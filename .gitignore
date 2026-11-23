@@ -10,3 +10,4 @@ attester.spec
 dist/
 build/
 .claude
+uv.lock
