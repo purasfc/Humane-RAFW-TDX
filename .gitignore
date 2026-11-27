@@ -11,3 +11,7 @@ dist/
 build/
 .claude
 uv.lock
+attester/run_dummy.py
+attester/certs/server.crt
+attester/certs/server.key
+attester/run_dummy.py
