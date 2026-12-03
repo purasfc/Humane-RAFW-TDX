@@ -1,90 +1,61 @@
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-import ssl
+import argparse
+import asyncio
 import base64
 import hashlib
-import subprocess
+import logging
 
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel
+
+from asgi_server import Server, make_server_context
 from cert_gen import generate_tls_cert
-from tdx_wrapper import get_tdx_quote
+from log_source import LogSource, default_log_source
+from quote_source import QuoteSource, default_quote_source
 
-IMA_LOG_PATH = "/sys/kernel/security/ima/ascii_runtime_measurements"
-
-priv_pem, cert_pem, cert_hash = generate_tls_cert()
-
-if len(cert_hash) != 32:
-    raise RuntimeError("cert_hash must be 32 bytes.")
+logger = logging.getLogger("attester")
 
 app = FastAPI()
 
-class AttestRequest(BaseModel):
-    nonce: str
+# quote の取得元。ATTESTER_QUOTE_SOURCE=tdx|dummy で切り替え (未指定なら /dev/tdx_guest の有無で自動選択)
+quote_source: QuoteSource = default_quote_source()
+# ログの取得元。ATTESTER_LOG_SOURCE=linux|dummy で切り替え (未指定なら OS で自動選択)
+log_source: LogSource = default_log_source()
+
 
 class AddRequest(BaseModel):
     a: int
     b: int
 
 
-def get_ima_log():
-    try:
-        with open(IMA_LOG_PATH, "rb") as f:
-            return f.read()
-    except Exception as e:
-        raise RuntimeError(f"Failed to read IMA log: {e}")
+@app.get("/attest")
+def attest(request: Request):
+    attestation = request.scope["extensions"]["attestation"]
+    cb: bytes = attestation["channel_binding"]
+    # TLS 層で実際に使った証明書の SHA256(SPKI)
+    spki_sha256: bytes = attestation["spki_sha256"]
 
-
-def get_tdeventlog():
-    try:
-        result = subprocess.run(
-            ["tdeventlog"],
-            capture_output=True,
-            timeout=30,
-        )
-        return result.stderr
-    except FileNotFoundError:
-        raise RuntimeError("tdeventlog command not found.")
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("tdeventlog command timed out.")
-
-
-@app.post("/attest")
-def attest(req: AttestRequest):
-    try:
-        nonce = base64.b64decode(req.nonce, validate=True)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid base64 format of nonce.")
-
-    if len(nonce) != 32:
-        raise HTTPException(status_code=400, detail="Nonce must be 32 bytes.")
-
-    try:
-        tdeventlog = get_tdeventlog()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-    try:
-        ima_log = get_ima_log()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-    nonce_log_hash = hashlib.sha256(nonce + tdeventlog + ima_log).digest()
-
-    report_data = cert_hash + nonce_log_hash
+    report_data = hashlib.sha512(cb + spki_sha256).digest()
     assert len(report_data) == 64
 
     try:
-        quote = get_tdx_quote(report_data)
+        quote = quote_source.get_quote(report_data)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"TDX Quote error: {e}")
 
+    try:
+        event_log = log_source.get_event_log()
+        ima_log = log_source.get_ima_log()
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Log read error: {e}")
+
     return {
         "quote": quote.hex(),
-        "tls_cert": cert_pem.decode(),
-        "cert_hash": cert_hash.hex(),
-        "tdeventlog": tdeventlog.decode("utf-8", errors="replace"),
-        "ima_log": ima_log.decode("utf-8", errors="replace"),
-        "nonce_log_hash": nonce_log_hash.hex(),
+        "event_log": base64.b64encode(event_log).decode(),
+        "ima_log": ima_log,
+        # 確認用: REPORTDATA の計算に使った SPKI ハッシュ
+        "spki_sha256": spki_sha256.hex(),
     }
+
 
 @app.post("/add")
 def add(req: AddRequest):
@@ -96,27 +67,39 @@ def add(req: AddRequest):
     }
 
 
+@app.get("/test")
+def test(request: Request):
+    cb: bytes = request.scope["extensions"]["attestation"]["channel_binding"]
+    print(cb)
+    return {"channel_binding" : cb.hex()}
+
+
 if __name__ == "__main__":
-    # 証明書を書き出し
-    with open("tls_cert.pem", "wb") as f:
-        f.write(cert_pem)
-    with open("tls_key.pem", "wb") as f:
-        f.write(priv_pem)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cert", help="TLS 証明書 (PEM)。省略時は自己署名証明書を生成する")
+    parser.add_argument("--key", help="TLS 秘密鍵 (PEM)。--cert と一緒に指定する")
+    args = parser.parse_args()
 
-    import uvicorn
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-    config = uvicorn.Config(
-        app=app,
-        host="0.0.0.0",
-        port=8443,
-        ssl_certfile="tls_cert.pem",
-        ssl_keyfile="tls_key.pem",
-    )
+    if bool(args.cert) != bool(args.key):
+        parser.error("--cert and --key must be given together")
 
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain("tls_cert.pem", "tls_key.pem")
-    ctx.options |= ssl.OP_NO_TICKET
-    config.ssl = ctx
+    if args.cert:
+        cert_path, key_path = args.cert, args.key
+    else:
+        # 証明書を生成して書き出し
+        priv_pem, cert_pem, _ = generate_tls_cert()
+        cert_path, key_path = "tls_cert.pem", "tls_key.pem"
+        with open(cert_path, "wb") as f:
+            f.write(cert_pem)
+        with open(key_path, "wb") as f:
+            f.write(priv_pem)
 
-    server = uvicorn.Server(config)
-    server.run()
+    ctx = make_server_context(cert_path, key_path)
+    logger.info("TLS cert: %s", cert_path)
+    logger.info("quote source: %s", type(quote_source).__name__)
+    logger.info("log source: %s", type(log_source).__name__)
+
+    server = Server(host="127.0.0.1", port=8000, ssl_context=ctx, app=app)
+    asyncio.run(server.start())
