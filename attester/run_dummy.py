@@ -9,6 +9,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
 from cert_gen import generate_tls_cert
+from dummy_quote import build_dummy_quote
 # from tdx_wrapper import get_tdx_quote
 
 IMA_LOG_PATH = "/sys/kernel/security/ima/ascii_runtime_measurements"
@@ -50,8 +51,8 @@ def get_tdeventlog():
         raise RuntimeError("tdeventlog command timed out.")
 
 def get_tdx_quote_dummy(report_data: bytes) -> bytes:
-    # Dummy implementation for testing purposes
-    return b"Dummy TDX quote data" + report_data
+    # 本物の quote v4 と同じ配置のダミー (REPORTDATA は offset 568)
+    return build_dummy_quote(report_data)
 
 def get_ima_log_dummy():
     # Dummy IMA log for testing purposes

@@ -1,6 +1,7 @@
 import socket, hashlib, json
 from OpenSSL import SSL
 from cryptography.hazmat.primitives import serialization
+from quote_parse import extract_report_data
 
 EXPORTER_LABEL = b"EXPORTER-Channel-Binding"
 
@@ -40,6 +41,6 @@ while True:
 data = json.loads(resp.split(b"\r\n\r\n", 1)[1])
 quote = bytes.fromhex(data["quote"])
 
-# 3. ダミーquoteの末尾64Bが REPORTDATA
-actual = quote[-64:]
+# 3. quote v4 の offset 568..632 が REPORTDATA
+actual = extract_report_data(quote)
 print("match:", actual == expected)
