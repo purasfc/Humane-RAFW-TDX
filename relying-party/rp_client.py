@@ -21,6 +21,7 @@ import select
 import socket
 import sys
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -37,7 +38,7 @@ from appraisal import (
     decide,
     load_reference,
 )
-from verifier import QvResult, default_verifier
+from verifier import QvResult, Verifier, default_verifier
 
 logger = logging.getLogger("rp_client")
 
@@ -250,8 +251,51 @@ def print_result(result: AttestationResult) -> None:
 
 
 # ---------------------------------------------------------------------------
-# main
+# セッション (/attest → 評価 → 判定 → /add) と main
 # ---------------------------------------------------------------------------
+
+@dataclass
+class SessionOutcome:
+    result: AttestationResult
+    trusted: bool                 # decide() の結果
+    add_result: Optional[int]     # trusted のときだけ /add を送り、その結果が入る
+    channel_binding: bytes        # この接続の cb
+    peer_spki_sha256: bytes       # この接続の相手証明書の SHA256(SPKI)
+
+
+def run_session(host: str, port: int, verifier: Verifier, reference: dict[str, Any],
+                a: int = 100, b: int = 200, verbose: bool = True) -> SessionOutcome:
+    """1 本の TLS 接続で /attest → appraise_evidence() → decide() を行い、True のときだけ /add を送る。"""
+    say = print if verbose else (lambda *_args, **_kw: None)
+
+    with AttestedConnection(host, port) as conn:
+        say(f"[tls] {conn.tls.get_protocol_version_name()}, cipher = {conn.tls.get_cipher_name()}")
+        say(f"[tls] cb          = {conn.channel_binding.hex()}")
+        say(f"[tls] spki_sha256 = {conn.peer_spki_sha256.hex()}")
+
+        evidence = fetch_evidence(conn)
+        say(f"[evidence] quote = {len(evidence.quote)} bytes, "
+            f"event_log = {len(evidence.event_log)} bytes, ima_log = {len(evidence.ima_log)} chars")
+
+        result = appraise_evidence(evidence, verifier, reference)
+        if verbose:
+            print_result(result)
+
+        outcome = SessionOutcome(result, False, None, conn.channel_binding, conn.peer_spki_sha256)
+
+        # 理由は decide() がログ (WARNING) に出す
+        if not decide(result, conn.channel_binding, conn.peer_spki_sha256):
+            say("Attester is Untrusted. Not sending anything; closing the connection.")
+            return outcome
+        outcome.trusted = True
+        say("Attester is Trusted and bound to this TLS connection.")
+
+        # 検証した同じ接続でアプリ通信を続ける
+        outcome.add_result = call_add_api(conn, a, b)
+        say(f"Secure Add Result: {a} + {b} = {outcome.add_result}  "
+            f"(request #{conn.requests_sent} on the same TLS connection)")
+    return outcome
+
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -266,29 +310,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     verifier = default_verifier()
     print(f"[config] attester = {host}:{port}, verifier = {type(verifier).__name__}")
 
-    with AttestedConnection(host, port) as conn:
-        print(f"[tls] {conn.tls.get_protocol_version_name()}, cipher = {conn.tls.get_cipher_name()}")
-        print(f"[tls] cb          = {conn.channel_binding.hex()}")
-        print(f"[tls] spki_sha256 = {conn.peer_spki_sha256.hex()}")
-
-        evidence = fetch_evidence(conn)
-        print(f"[evidence] quote = {len(evidence.quote)} bytes, "
-              f"event_log = {len(evidence.event_log)} bytes, ima_log = {len(evidence.ima_log)} chars")
-
-        result = appraise_evidence(evidence, verifier, reference)
-        print_result(result)
-
-        # 理由は decide() がログ (WARNING) に出す
-        if not decide(result, conn.channel_binding, conn.peer_spki_sha256):
-            print("Attester is Untrusted. Not sending anything; closing the connection.")
-            return 1
-        print("Attester is Trusted and bound to this TLS connection.")
-
-        # 検証した同じ接続でアプリ通信を続ける
-        x, y = 100, 200
-        r = call_add_api(conn, x, y)
-        print(f"Secure Add Result: {x} + {y} = {r}  (request #{conn.requests_sent} on the same TLS connection)")
-    return 0
+    outcome = run_session(host, port, verifier, reference)
+    return 0 if outcome.trusted else 1
 
 
 if __name__ == "__main__":
