@@ -1,637 +1,295 @@
-import os
-import ssl
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.ssl_ import create_urllib3_context
+"""Relying Party クライアント (post-handshake attestation)。
+
+1 本の TLS 1.3 接続の上で:
+  1. ハンドシェイク直後に cb (RFC 9266 tls-exporter) と相手証明書の SHA256(SPKI) を取得
+  2. GET /attest で Evidence (quote / イベントログ / IMA ログ) を受け取る
+  3. appraise_evidence() (Verifier 役) で評価し、decide() (Relying Party 役) で
+     quote がこの接続に結びついているかを判定
+  4. True のときだけ、同じ接続で POST /add を送る
+
+環境変数:
+  RP_VERIFIER=qvl|dummy   quote の検証方法 (未指定なら Linux は qvl、それ以外は dummy)
+"""
+
+import argparse
 import base64
 import hashlib
-import tomllib
-import ctypes
-import datetime
+import ipaddress
+import json
+import logging
+import select
+import socket
 import sys
-import atexit
-from enum import IntEnum
-from qvl_wrapper import verify_quote, QvlVerifyOutPy
+import tomllib
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlsplit
 
-SETTINGS_PATH = "./settings.toml"
-PINNED_CERT_PATH = "./pinned_attester_cert.pem"
+import h11
+from cryptography.hazmat.primitives import serialization
+from OpenSSL import SSL
 
-ROOT_KEY_ID_SIZE = 48
-PLATFORM_INSTANCE_ID_SIZE = 16
-MAX_SA_LIST_SIZE = 320
+from appraisal import (
+    DEFAULT_REFERENCE_PATH,
+    AttestationResult,
+    Evidence,
+    appraise_evidence,
+    decide,
+    load_reference,
+)
+from verifier import QvResult, default_verifier
 
-class QvResult(IntEnum):
-    OK = 0x00000000
-    
-    CONFIG_NEEDED = 0x0000A001
-    OUT_OF_DATE = 0x0000A002
-    OUT_OF_DATE_AND_CONFIG_NEEDED = 0x0000A003
-    
-    INVALID_SIGNATURE = 0x0000A004
-    REVOKED = 0x0000A005
-    UNSPECIFIED = 0x0000A006
+logger = logging.getLogger("rp_client")
 
-    SW_HARDENING_NEEDED = 0x0000A007
-    CONFIG_AND_SW_HARDENING_NEEDED = 0x0000A008
-
-    TD_RELAUNCH_ADVISED = 0x0000A009
-    TD_RELAUNCH_ADVISED_CONFIG_NEEDED = 0x0000A00A
-
-class PckCertFlag(IntEnum):
-    FALSE = 0
-    TRUE = 1
-    UNDEFINED = 2
-
-class SupplementalData(ctypes.Structure):
-    _fields_ = [
-        ("version", ctypes.c_int32),
-        ("earliest_issue_date", ctypes.c_int64),
-        ("latest_issue_date", ctypes.c_int64),
-        ("earliest_expiration_date", ctypes.c_int64),
-        ("tcb_level_date_tag", ctypes.c_int64),
-        ("pck_crl_num", ctypes.c_uint32),
-        ("root_ca_crl_num", ctypes.c_uint32),
-        ("tcb_eval_ref_num", ctypes.c_uint32),
-        ("root_key_id", ctypes.c_uint8 * ROOT_KEY_ID_SIZE),
-        ("pck_ppid", ctypes.c_uint8 * 16),
-        ("tcb_cpusvn", ctypes.c_uint8 * 16),
-        ("tcb_pce_isvsvn", ctypes.c_uint16),
-        ("pce_id", ctypes.c_uint16),
-        ("tee_type", ctypes.c_uint32),
-        ("sgx_type", ctypes.c_uint8),
-        ("platform_instance_id", ctypes.c_uint8 * PLATFORM_INSTANCE_ID_SIZE),
-
-        ("dynamic_platform", ctypes.c_uint32),
-        ("cached_keys", ctypes.c_uint32),
-        ("smt_enabled", ctypes.c_uint32),
-
-        ("sa_list", ctypes.c_char * MAX_SA_LIST_SIZE),
-        ("qe_iden_earliest_issue_date", ctypes.c_int64),
-        ("qe_iden_latest_issue_date", ctypes.c_int64),
-        ("qe_iden_earliest_expiration_date", ctypes.c_int64),
-        ("qe_iden_tcb_level_date_tag", ctypes.c_int64),
-        ("qe_iden_tcb_eval_ref_num", ctypes.c_uint32),
-        ("qe_iden_status", ctypes.c_uint32),
-    ]
+DEFAULT_SETTINGS_PATH = Path("./settings.toml")
+EXPORTER_LABEL = b"EXPORTER-Channel-Binding"
+IO_TIMEOUT = 60.0
 
 
-def cleanup_pinned_cert():
-    try:
-        if os.path.exists(PINNED_CERT_PATH):
-            os.remove(PINNED_CERT_PATH)
-            print(f"[cleanup] Removed {PINNED_CERT_PATH}")
-    except Exception as e:
-        print(f"[cleanup] Failed to remove pinned cert: {e}")
+# ---------------------------------------------------------------------------
+# settings.toml
+# ---------------------------------------------------------------------------
 
-atexit.register(cleanup_pinned_cert)
-
-
-def resolve_attester_url() -> str:
-    with open(SETTINGS_PATH, "rb") as f:
+def resolve_attester_address(settings_path: Path | str) -> tuple[str, int]:
+    with open(settings_path, "rb") as f:
         settings = tomllib.load(f)
-    url = settings["network"]["attester_url"]
-
-    if not url.endswith("/"):
-        url += "/"
-    return url
-
-
-def generate_nonce() -> bytes:
-    return os.urandom(32)
+    url = urlsplit(settings["network"]["attester_url"])
+    if url.scheme != "https" or not url.hostname:
+        raise ValueError(f"attester_url must be https://host[:port]/, got {url.geturl()!r}")
+    return url.hostname, url.port or 443
 
 
-def request_quote():
-    nonce = generate_nonce()
-    payload = {"nonce": base64.b64encode(nonce).decode()}
+# ---------------------------------------------------------------------------
+# TLS + HTTP/1.1 (keep-alive)
+# ---------------------------------------------------------------------------
 
-    res = requests.post(
-        ATTESTER_URL + "attest",
-        json = payload,
-        verify = False,
-        timeout = 60
-    )
-
-    res.raise_for_status()
-    data = res.json()
-
-    quote_hex = data["quote"]
-    tls_cert_pem = data["tls_cert"].encode()
-    cert_hash_hex = data["cert_hash"]
-    tdeventlog = data["tdeventlog"].encode("utf-8")
-    ima_log = data["ima_log"].encode("utf-8")
-    nonce_log_hash_hex = data["nonce_log_hash"]
-
-    calc = hashlib.sha256(tls_cert_pem).hexdigest()
-
-    if calc != cert_hash_hex:
-        raise RuntimeError("cert_hash mismatch")
-
-    print("Obtained TD Quote successfully.")
-    print(f"Quote size: {len(quote_hex)//2} bytes")
-    print(f"Nonce sent: {nonce.hex()}")
-
-    with open(PINNED_CERT_PATH, "wb") as f:
-        f.write(tls_cert_pem)
-
-    print(f"Saved pinned certificate: {PINNED_CERT_PATH}")
-
-    tdeventlog_path = "./tdeventlog.txt"
-    with open(tdeventlog_path, "wb") as f:
-        f.write(tdeventlog)
-
-    print(f"Saved TD Event Log: {tdeventlog_path}")
-
-    ima_log_path = "./ima_runtime_measurements.txt"
-    with open(ima_log_path, "wb") as f:
-        f.write(ima_log)
-
-    print(f"Saved IMA runtime measurements: {ima_log_path}")
+class HTTPError(Exception):
+    pass
 
 
-    return {
-        "nonce": nonce,
-        "quote": quote_hex,
-        "tls_cert": tls_cert_pem,
-        "cert_hash": cert_hash_hex,
-        "tdeventlog": tdeventlog,
-        "ima_log": ima_log,
-        "nonce_log_hash": bytes.fromhex(nonce_log_hash_hex),
-    }
+class AttestedConnection:
+    """1 本の TLS 1.3 接続。HTTP は h11 で keep-alive にして、同じ接続で複数リクエストを送る。
 
+    サーバー証明書は PKI では検証しない (VERIFY_NONE)。サーバーの正当性は、quote の REPORTDATA が
+    この接続の cb と証明書の SPKI に結びついていることで確認する (decide())。
+    """
 
-# Supplemental Dataを専用構造体に変換
-def parse_supplemental_data(supp_bytes: bytes) -> SupplementalData:
-    if len(supp_bytes) < ctypes.sizeof(SupplementalData):
-        raise RuntimeError("Supplemental Data size is too small.")
+    def __init__(self, host: str, port: int, timeout: float = IO_TIMEOUT):
+        self.host, self.port, self.timeout = host, port, timeout
 
-    return SupplementalData.from_buffer_copy(supp_bytes)
+        ctx = SSL.Context(SSL.TLS_CLIENT_METHOD)
+        ctx.set_min_proto_version(SSL.TLS1_3_VERSION)
+        ctx.set_max_proto_version(SSL.TLS1_3_VERSION)
+        ctx.set_verify(SSL.VERIFY_NONE)
 
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        # pyOpenSSL はソケットのタイムアウトを扱えないため、ノンブロッキングにして select で待つ
+        self.sock.setblocking(False)
+        self.tls = SSL.Connection(ctx, self.sock)
+        if not _is_ip_address(host):
+            self.tls.set_tlsext_host_name(host.encode("idna"))
+        self.tls.set_connect_state()
+        self._io(self.tls.do_handshake)
 
-# 測定値比較関数
-def check_measurement(name: str, actual: bytes, expected: bytes | None):
-    if expected is None:
-        print(f"{name} skipped (reference is none).")
-        return
+        version = self.tls.get_protocol_version_name()
+        if version != "TLSv1.3":
+            raise SSL.Error(f"negotiated {version}, TLS 1.3 required")
 
-    if actual != expected:
-        raise RuntimeError(
-            f"Measurement mismatch: {name}\n"
-            f"  expected: {expected.hex()}\n"
-            f"  actual  : {actual.hex()}"
+        # ハンドシェイク直後に、この接続に固有の値を取る
+        self.channel_binding: bytes = self.tls.export_keying_material(EXPORTER_LABEL, 32)
+        cert = self.tls.get_peer_certificate(as_cryptography=True)
+        if cert is None:
+            raise SSL.Error("server did not present a certificate")
+        spki = cert.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
         )
+        self.peer_spki_sha256: bytes = hashlib.sha256(spki).digest()
 
-    print(f"{name} matched.")
+        self.http = h11.Connection(h11.CLIENT)
+        self.requests_sent = 0
 
+    # -- 低レベル I/O --------------------------------------------------------
 
-def fmt_time(t: int) -> str:
-    if t == 0:
-        return "N/A"
-    return datetime.datetime.fromtimestamp(t, tz=datetime.timezone.utc).isoformat()
+    def _wait(self, readable: bool) -> None:
+        r, w, _ = select.select([self.sock] if readable else [], [] if readable else [self.sock], [], self.timeout)
+        if not (r or w):
+            raise TimeoutError(f"no response from {self.host}:{self.port} within {self.timeout}s")
 
+    def _io(self, fn, *args):
+        while True:
+            try:
+                return fn(*args)
+            except SSL.WantReadError:
+                self._wait(readable=True)
+            except SSL.WantWriteError:
+                self._wait(readable=False)
 
-def parse_sa_list(sa_bytes: bytes) -> list[str]:
-    s = sa_bytes.split(b'\x00', 1)[0].decode("ascii", errors="ignore").strip()
+    def _send_bytes(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            n = self._io(self.tls.send, bytes(view[:16384]))
+            view = view[n:]
 
-    if not s:
-        return []
-
-    return [item.strip() for item in s.split(",") if item.strip()]
-
-
-# QuoteとSupplemental Dataの内容物検証
-def appraise_quote(quote: bytes, qvl_out: QvlVerifyOutPy,
-    cert_hash_hex: str, nonce: bytes, tdeventlog: bytes, ima_log: bytes, nonce_log_hash: bytes) -> bool:
-    
-    quote_size = len(quote)
-
-    if quote_size < 8:
-        print(f"Invalid Quote size: {quote_size}")
-        return False
-
-    quote_version = int.from_bytes(quote[0:2], byteorder="little", signed=False)
-    tee_type = int.from_bytes(quote[4:8], byteorder="little", signed=False)
-
-    # Quoteバージョンの確認
-    print(f"\nQuote version -> {quote_version}\n")
-    
-    if quote_version == 4:
-        report_base = 48
-    elif quote_version == 5:
-        report_base = 54
-    else:
-        print("Invalid Quote type.")
-        return False
-
-    if quote_size < report_base + 564:
-        print(f"Invalid Quote size: {quote_size}")
-        return False
-
-    # TEEタイプの確認
-    print(f"TEE type -> {tee_type:#x}\n")
-
-    if tee_type != 0x81:
-        print("The Quote is not for TDX.")
-        return False
-
-    # Quoteタイプの識別。sgx_quote_4.hの場合は無条件に-1とする
-    if quote_version == 5:
-        quote_type = int.from_bytes(quote[48:50], byteorder='little')
-    else:
-        quote_type = -1
-
-    # 各種測定値等のパース
-    tee_tcb_svn = quote[report_base:report_base+16]
-    mr_seam = quote[report_base+16:report_base+16+48]
-    mrsigner_seam = quote[report_base+64:report_base+64+48]
-    seam_attributes = quote[report_base+112:report_base+112+8]
-    td_attributes = quote[report_base+120:report_base+120+8]
-    xfam = quote[report_base+128:report_base+128+8]
-    mr_td = quote[report_base+136:report_base+136+48]
-    mr_config_id = quote[report_base+184:report_base+184+48]
-    mr_owner = quote[report_base+232:report_base+232+48]
-    mr_owner_config = quote[report_base+280:report_base+280+48]
-    rtmr_0 = quote[report_base+328:report_base+328+48]
-    rtmr_1 = quote[report_base+328+48:report_base+328+48*2]
-    rtmr_2 = quote[report_base+328+48*2:report_base+328+48*3]
-    rtmr_3 = quote[report_base+328+48*3:report_base+328+48*4]
-    report_data = quote[report_base+520:report_base+520+64]
-
-    if quote_type == 3 or quote_type == 4:
-        tee_tcb_svn2 = quote[report_base+584:report_base+584+16]
-        mr_servicetd = quote[report_base+600:report_base+600+48]
-
-    if quote_type == 4:
-        vmid = int.from_bytes(quote[report_base+648:report_base+649], byteorder='little')
-        td_id = quote[report_base+649:report_base+681]
-        devinfo = quote[report_base+681:report_base+729]
-        init_server_td_hash = quote[report_base+729:report_base+729+48]
-        init_server_td_attr = quote[report_base+777:report_base+777+8]
-        init_cpu_svn = quote[report_base+785:report_base+785+16]
-        init_tee_tcb_svn = quote[report_base+801:report_base+801+16]
-        init_tee_fmspc = quote[report_base+817:report_base+817+12]
-        curr_server_td_hash = quote[report_base+829:report_base+829+48]
-        curr_server_td_attr = quote[report_base+877:report_base+877+8]
-
-
-
-    print("\n[Report Body in TD Quote]")
-    print(f"{'MRSEAM':<21}-> {mr_seam.hex()}\n")
-    print(f"{'MRSIGNERSEAM':<21}-> {mrsigner_seam.hex()}\n")
-    print(f"{'SEAM Attributes':<21}-> {seam_attributes.hex()}\n")
-    print(f"{'TD Attributes':<21}-> {td_attributes.hex()}\n")
-    print(f"{'XFAM':<21}-> {xfam.hex()}\n")
-    print(f"{'MRTD':<21}-> {mr_td.hex()}\n")
-    print(f"{'MRCONFIGID':<21}-> {mr_config_id.hex()}\n")
-    print(f"{'MROWNER':<21}-> {mr_owner.hex()}\n")
-    print(f"{'MROWNERCONFIG':<21}-> {mr_owner_config.hex()}\n")
-    print(f"{'RTMR[0]':<21}-> {rtmr_0.hex()}\n")
-    print(f"{'RTMR[1]':<21}-> {rtmr_1.hex()}\n")
-    print(f"{'RTMR[2]':<21}-> {rtmr_2.hex()}\n")
-    print(f"{'RTMR[3]':<21}-> {rtmr_3.hex()}\n")
-    print(f"{'Report Data':<21}-> {report_data.hex()}\n")
-
-    if quote_type == 3 or quote_type == 4:
-        print(f"{'TEE_TCB_SVN2':<21}-> {tee_tcb_svn2.hex()}\n")
-        print(f"{'MR_SERVICETD':<21}-> {mr_servicetd.hex()}\n")
-
-    if quote_type == 4:
-        print(f"{'VMID':<21}-> {vmid}\n")
-        print(f"{'TD_ID':<21}-> {td_id.hex()}\n")
-        print(f"{'DEVINFO':<21}-> {devinfo.hex()}\n")
-        print(f"{'INIT_SERVER_TD_HASH':<21}-> {init_server_td_hash.hex()}\n")
-        print(f"{'INIT_SERVER_TD_ATTR':<21}-> {init_server_td_attr.hex()}\n")
-        print(f"{'INIT_CPU_SVN':<21}-> {init_cpu_svn.hex()}\n")
-        print(f"{'INIT_TEE_TCB_SVN':<21}-> {init_tee_tcb_svn.hex()}\n")
-        print(f"{'INIT_TEE_FMSPC':<21}-> {init_tee_fmspc.hex()}\n")
-        print(f"{'CURR_SERVER_TD_HASH':<21}-> {curr_server_td_hash.hex()}\n")
-        print(f"{'CURR_SERVER_TD_ATTR':<21}-> {curr_server_td_attr.hex()}\n")
-
-    td_attr_int = int.from_bytes(td_attributes, byteorder="little", signed=False)
-    is_debug_enabled = bool(td_attr_int & 0x1)
-
-    print(f"Is TD in Debug mode? -> {is_debug_enabled}\n")
-    print(f"Collateral expiration status -> {qvl_out.collateral_expiration_status}\n")
-
-    # リファレンス値の読み込み
-    with open("reference.toml", "rb") as f:
-        ref = tomllib.load(f)
-
-    def load_ref(key: str) -> bytes | None:
-        val = ref["measurements"][key]
-        if val == "none":
-            return None
-        return bytes.fromhex(val)
-
-    ref_mr_td = load_ref("mr_td")
-    ref_mr_seam = load_ref("mr_seam")
-    ref_mrsigner_seam = load_ref("mrsigner_seam")
-
-    ref_rtmr0 = load_ref("rtmr0")
-    ref_rtmr1 = load_ref("rtmr1")
-    ref_rtmr2 = load_ref("rtmr2")
-    ref_rtmr3 = load_ref("rtmr3")
-
-    ref_mr_config_id = load_ref("mr_config_id")
-    ref_mr_owner = load_ref("mr_owner")
-    ref_mr_owner_config = load_ref("mr_owner_config")
-
-    allow_debug = ref["policy"]["allow_debug"]
-    allow_collateral_expiration = ref["policy"]["allow_collateral_expiration"]
-    allow_cfg_needed = ref["policy"]["allow_configuration_needed"]
-    allow_sw_hardening = ref["policy"]["allow_sw_hardening_needed"]
-    allow_out_of_date = ref["policy"]["allow_out_of_date"]
-    allow_td_relaunch_advised = ref["policy"]["allow_td_relaunch_advised"]
-    allow_smt_enabled = ref["policy"]["allow_smt_enabled"]
-    req_tcb_eval_ds_num = ref["policy"]["required_tcb_eval_ds_num"]
-    allowed_sa_list = ref["policy"]["allowed_sa_list"]
-
-    # RAステータスチェック
-    ra_status = QvResult(qvl_out.quote_verification_result)
-    print(f"RA Status: {ra_status.name} ({ra_status.value:#x})")
-
-    if ra_status == QvResult.OK:
-        print("Quote is trusted.")
-
-    if (ra_status == QvResult.INVALID_SIGNATURE
-        or ra_status == QvResult.REVOKED
-        or ra_status == QvResult.UNSPECIFIED):
-        print("Quote is untrusted.")
-        return False
-
-    if (ra_status == QvResult.CONFIG_NEEDED
-        or ra_status == QvResult.OUT_OF_DATE_AND_CONFIG_NEEDED
-        or ra_status == QvResult.CONFIG_AND_SW_HARDENING_NEEDED
-        or ra_status == QvResult.TD_RELAUNCH_ADVISED_CONFIG_NEEDED):
-        if allow_cfg_needed:
-            print("CONFIGURATION_NEEDED is allowed by user's policy.")
-        else:
-            print("CONFIGURATION_NEEDED is disallowed by user's policy.")
-            return False
-
-    if (ra_status == QvResult.SW_HARDENING_NEEDED
-        or ra_status == QvResult.CONFIG_AND_SW_HARDENING_NEEDED):
-        if allow_sw_hardening:
-            print("SW_HARDENING_NEEDED is allowed by user's policy.")
-        else:
-            print("SW_HARDENING_NEEDED is disallowed by user's policy.")
-            return False
-
-    if (ra_status == QvResult.OUT_OF_DATE
-        or ra_status == QvResult.OUT_OF_DATE_AND_CONFIG_NEEDED):
-        if allow_out_of_date:
-            print("OUT_OF_DATE is allowed by user's policy.")
-        else:
-            print("OUT_OF_DATE is disallowed by user's policy.")
-            return False
-
-    if (ra_status == QvResult.TD_RELAUNCH_ADVISED
-        or ra_status == QvResult.TD_RELAUNCH_ADVISED_CONFIG_NEEDED):
-        if allow_td_relaunch_advised:
-            print("TD_RELAUNCH_ADVISED is allowed by user's policy.")
-        else:
-            print("TD_RELAUNCH_ADVISED is disallowed by user's policy.")
-            return False
-    
-
-    # 測定値チェック
-    try:
-        check_measurement("MRTD", mr_td, ref_mr_td)
-        check_measurement("MRSEAM", mr_seam, ref_mr_seam)
-        check_measurement("MRSIGNERSEAM", mrsigner_seam, ref_mrsigner_seam)
-        check_measurement("RTMR[0]", rtmr_0, ref_rtmr0)
-        check_measurement("RTMR[1]", rtmr_1, ref_rtmr1)
-        check_measurement("RTMR[2]", rtmr_2, ref_rtmr2)
-        check_measurement("RTMR[3]", rtmr_3, ref_rtmr3)
-        check_measurement("MRCONFIGID", mr_config_id, ref_mr_config_id)
-        check_measurement("MROWNER", mr_owner, ref_mr_owner)
-        check_measurement("MROWNERCONFIG", mr_owner_config, ref_mr_owner_config)
-
-    except RuntimeError as e:
-        print(e)
-        return False
-
-    # ポリシチェック
-    if not allow_debug and is_debug_enabled:
-        print("TD Debug mode is disallowed by user's policy.")
-        return False
-    
-    elif allow_debug and is_debug_enabled:
-        print("TD Debug mode is allowed by user's policy.")
-
-    else:
-        print("TD is not in Debug mode.")
-
-    
-    if not allow_collateral_expiration and qvl_out.collateral_expiration_status > 0:
-        print("Collateral has expired, disallowed by user's policy.")
-        return False
-
-    elif allow_collateral_expiration and qvl_out.collateral_expiration_status > 0:
-        print("Collateral has expired, allowed by user's policy.")
-
-    else:
-        print("Collateral hasn't expired.")
-
-    
-    # Supplemental Dataの処理
-    if qvl_out.supplemental_data != None:
+    def _recv_bytes(self) -> bytes:
         try:
-            supp = parse_supplemental_data(qvl_out.supplemental_data)
-        except RuntimeError as e:
-            print(e)
-            return False
-    else:
-        print("Cannot obtain Supplemental Data.")
-        return False
+            return self._io(self.tls.recv, 65536)
+        except (SSL.ZeroReturnError, SSL.SysCallError):
+            return b""  # 相手が接続を閉じた
 
-    print(len(qvl_out.supplemental_data))
-    print(ctypes.sizeof(SupplementalData))
+    # -- HTTP ---------------------------------------------------------------
+
+    def request(self, method: str, target: str, json_body: Any = None) -> tuple[int, bytes]:
+        if self.http.our_state is not h11.IDLE:
+            raise HTTPError(f"connection cannot be reused (state: {self.http.our_state})")
+
+        body = b"" if json_body is None else json.dumps(json_body).encode()
+        headers = [("Host", f"{self.host}:{self.port}")]
+        if json_body is not None:
+            headers += [("Content-Type", "application/json"), ("Content-Length", str(len(body)))]
+
+        self._send_bytes(self.http.send(h11.Request(method=method, target=target, headers=headers)))
+        if body:
+            self._send_bytes(self.http.send(h11.Data(data=body)))
+        self._send_bytes(self.http.send(h11.EndOfMessage()))
+        self.requests_sent += 1
+
+        # Content-Length (または chunked) に従ってレスポンスを最後まで読む。接続は閉じない
+        status: Optional[int] = None
+        resp_body = bytearray()
+        while True:
+            event = self.http.next_event()
+            if event is h11.NEED_DATA:
+                self.http.receive_data(self._recv_bytes())
+            elif isinstance(event, h11.Response):
+                status = event.status_code
+            elif isinstance(event, h11.Data):
+                resp_body += event.data
+            elif isinstance(event, h11.EndOfMessage):
+                break
+            elif isinstance(event, h11.ConnectionClosed):
+                raise HTTPError("server closed the connection before responding")
+
+        assert status is not None
+        # 次のリクエストを同じ接続で送れるようにする。サーバーが close を返した場合は再利用不可
+        if self.http.our_state is h11.DONE and self.http.their_state is h11.DONE:
+            self.http.start_next_cycle()
+        return status, bytes(resp_body)
+
+    def close(self) -> None:
+        try:
+            self.tls.shutdown()
+        except SSL.Error:
+            pass
+        self.sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
-    # Supplemental Dataの内容表示
-    print("\n[Supplemental Data]")
-    major = supp.version & 0xFFFF
-    minor = (supp.version >> 16) & 0xFFFF
-
-    W = 33
-    print(f"{'version':<{W}}-> {major}.{minor}")
-    print(f"{'earliest_issue_date':<{W}}-> {fmt_time(supp.earliest_issue_date)}")
-    print(f"{'latest_issue_date':<{W}}-> {fmt_time(supp.latest_issue_date)}")
-    print(f"{'earliest_expiration_date':<{W}}-> {fmt_time(supp.earliest_expiration_date)}")
-    print(f"{'tcb_level_date_tag':<{W}}-> {fmt_time(supp.tcb_level_date_tag)}")
-    print(f"{'pck_crl_num':<{W}}-> {supp.pck_crl_num}")
-    print(f"{'root_ca_crl_num':<{W}}-> {supp.root_ca_crl_num}")
-    print(f"{'tcb_eval_ref_num':<{W}}-> {supp.tcb_eval_ref_num}")
-    print(f"{'root_key_id':<{W}}-> {bytes(supp.root_key_id).hex()}")
-    print(f"{'pck_ppid':<{W}}-> {bytes(supp.pck_ppid).hex()}")
-    print(f"{'tcb_cpusvn':<{W}}-> {bytes(supp.tcb_cpusvn).hex()}")
-    print(f"{'tcb_pce_isvsvn':<{W}}-> {supp.tcb_pce_isvsvn}")
-    print(f"{'pce_id':<{W}}-> {supp.pce_id}")
-    print(f"{'tee_type':<{W}}-> {hex(supp.tee_type)}")
-    print(f"{'sgx_type':<{W}}-> {supp.sgx_type}")
-    print(f"{'platform_instance_id':<{W}}-> {bytes(supp.platform_instance_id).hex()}")
-    print(f"{'dynamic_platform':<{W}}-> {PckCertFlag(supp.dynamic_platform).name}")
-    print(f"{'cached_keys':<{W}}-> {PckCertFlag(supp.cached_keys).name}")
-    print(f"{'smt_enabled':<{W}}-> {PckCertFlag(supp.smt_enabled).name}")
-
-    sa = supp.sa_list.rstrip(b"\x00").decode(errors="ignore")
-    print(f"{'sa_list':<{W}}-> {sa if sa else '(empty)'}")
-
-    print(f"{'qe_iden_earliest_issue_date':<{W}}-> {fmt_time(supp.qe_iden_earliest_issue_date)}")
-    print(f"{'qe_iden_latest_issue_date':<{W}}-> {fmt_time(supp.qe_iden_latest_issue_date)}")
-    print(f"{'qe_iden_earliest_expiration_date':<{W}}-> {fmt_time(supp.qe_iden_earliest_expiration_date)}")
-    print(f"{'qe_iden_tcb_level_date_tag':<{W}}-> {fmt_time(supp.qe_iden_tcb_level_date_tag)}")
-    print(f"{'qe_iden_tcb_eval_ref_num':<{W}}-> {supp.qe_iden_tcb_eval_ref_num}")
-
+def _is_ip_address(host: str) -> bool:
     try:
-        print(f"{'qe_iden_status':<{W}}-> {QvResult(supp.qe_iden_status).name}")
+        ipaddress.ip_address(host)
+        return True
     except ValueError:
-        print(f"{'qe_iden_status':<{W}}-> UNKNOWN ({hex(supp.qe_iden_status)})")
-
-    print("")
-
-
-    # ポリシチェック
-    if supp.smt_enabled == PckCertFlag.TRUE:
-        if not allow_smt_enabled:
-            print("SMT is enabled, disallowed by user's policy.")
-            return False
-        else:
-            print("SMT is enabled, allowed by user's policy.")
-    
-    elif supp.smt_enabled == PckCertFlag.FALSE:
-        print("SMT is disabled.")
-    
-    else:
-        print("Unknown SMT status flag.")
         return False
 
-    
-    if supp.tcb_eval_ref_num < req_tcb_eval_ds_num:
-        print(f"Insufficient TCB Evaluation Dataset Number. Expected: {req_tcb_eval_ds_num} or more")
-        return False
-    else:
-        print("Sufficient TCB Evaluation Dataset Number.")
 
-    
-    sa_actual = parse_sa_list(supp.sa_list)
-    
-    if not sa_actual:
-        print("No Security Advisories reported.")
+# ---------------------------------------------------------------------------
+# アプリ通信
+# ---------------------------------------------------------------------------
 
-    else:
-        disallowed = set(sa_actual) - set(allowed_sa_list)
-
-        if disallowed:
-            print("Disallowed Security Advisories detected:\n"
-                + "\n".join(f"  - {sa}" for sa in disallowed))
-            return False
-
-        print("All Security Advisories are allowed by user's policy.")
-
-    # Report Dataの検証。前半32バイトは動的TLS証明書のSHA256ハッシュ値、
-    # 後半32バイトはSHA256(nonce + tdeventlog + ima_log)
-    cert_hash = bytes.fromhex(cert_hash_hex)
-
-    if len(cert_hash) != 32:
-        print("cert_hash must be 32 bytes.")
-        return False
-
-    expected_nonce_log_hash = hashlib.sha256(nonce + tdeventlog + ima_log).digest()
-
-    expected_report_data = cert_hash + expected_nonce_log_hash
-
-    if report_data != expected_report_data:
-        print(
-            "Report Data mismatch\n"
-            f" expected: {expected_report_data.hex()}\n"
-            f" actual  : {report_data.hex()}"
-        )
-        return False
-
-    else:
-        print("Report Data matched.")
-
-    return True
-
-
-class PinnedCertAdapter(HTTPAdapter):
-    """ピンニング済み証明書でサーバを検証するが、SAN/ホスト名検証は行わない。
-    証明書の真正性はTDX QuoteのReport Data (SHA256(cert)) で保証済みのため、
-    SANによるホスト名検証は冗長である。"""
-
-    def __init__(self, ca_cert_path, **kwargs):
-        self.ca_cert_path = ca_cert_path
-        super().__init__(**kwargs)
-
-    def init_poolmanager(self, *args, **kwargs):
-        ctx = create_urllib3_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_REQUIRED
-        ctx.load_verify_locations(self.ca_cert_path)
-        kwargs["ssl_context"] = ctx
-        # server_hostnameにIPが渡るとurllib3内部でSANマッチが走るため、
-        # assert_hostnameをFalseにしてurllib3レベルのチェックも無効化する
-        kwargs["assert_hostname"] = False
-        return super().init_poolmanager(*args, **kwargs)
-
-
-def call_add_api(a: int, b: int) -> int:
-    if not os.path.exists(PINNED_CERT_PATH):
-        raise RuntimeError("Pinned certificate not found. RA must be done first.")
-
-    session = requests.Session()
-    session.mount("https://", PinnedCertAdapter(PINNED_CERT_PATH))
-
-    res = session.post(
-        ATTESTER_URL + "add",
-        json={"a": a, "b": b},
-        timeout=10,
+def fetch_evidence(conn: AttestedConnection) -> Evidence:
+    status, body = conn.request("GET", "/attest")
+    if status != 200:
+        raise HTTPError(f"/attest returned {status}: {body[:200]!r}")
+    data = json.loads(body)
+    # data["spki_sha256"] は attester の自己申告なので使わない (SPKI は TLS 接続から取る)
+    return Evidence(
+        quote=bytes.fromhex(data["quote"]),
+        event_log=base64.b64decode(data["event_log"]),
+        ima_log=data["ima_log"],
     )
 
-    res.raise_for_status()
 
-    data = res.json()
-    return data["result"]
+def call_add_api(conn: AttestedConnection, a: int, b: int) -> int:
+    """検証済みの接続で /add を呼ぶ。"""
+    status, body = conn.request("POST", "/add", {"a": a, "b": b})
+    if status != 200:
+        raise HTTPError(f"/add returned {status}: {body[:200]!r}")
+    return json.loads(body)["result"]
 
 
+def print_result(result: AttestationResult) -> None:
+    print("\n[Attestation Result]")
+    if result.tcb_status is not None:
+        try:
+            name = QvResult(result.tcb_status).name
+        except ValueError:
+            name = "UNKNOWN"
+        print(f"{'TCB status':<21}-> {name} ({result.tcb_status:#x})")
+    td_report = result.claims.get("td_report", {})
+    for key in ("mr_seam", "mrsigner_seam", "td_attributes", "xfam", "mr_td", "mr_config_id",
+                "mr_owner", "mr_owner_config", "rtmr0", "rtmr1", "rtmr2", "rtmr3", "report_data"):
+        if key in td_report:
+            print(f"{key.upper():<21}-> {td_report[key].hex()}")
+    if "is_debug" in result.claims:
+        print(f"{'Debug mode':<21}-> {result.claims['is_debug']}")
+    if "supplemental" in result.claims:
+        print("\n[Supplemental Data]")
+        for line in result.claims["supplemental"]:
+            print(line)
+    for w in result.warnings:
+        print(f"WARNING: {w}")
+    for r in result.reasons:
+        print(f"REJECT: {r}")
+    print(f"{'allowed':<21}-> {result.allowed}\n")
 
-def do_RA():
-    result = request_quote()
-    quote_bytes = bytes.fromhex(result["quote"])
 
-    verify_result = verify_quote(quote_bytes)
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
 
-    if verify_result.wrapper_ret != 0:
-        print(f"Failed to verify Quote. wrapper_ret: {verify_result.wrapper_ret:#x}")
-    if verify_result.dcap_ret != 0:
-        print(f"Failed to verify Quote. dcap_ret: {verify_result.dcap_ret:#x}")
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--settings", default=DEFAULT_SETTINGS_PATH, help="settings.toml のパス")
+    parser.add_argument("--reference", default=DEFAULT_REFERENCE_PATH, help="reference.toml のパス")
+    args = parser.parse_args(argv)
 
-    status = appraise_quote(quote_bytes, verify_result,
-        result["cert_hash"], result["nonce"], result["tdeventlog"], result["ima_log"], result["nonce_log_hash"])
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
-    if status:
-        print("\nAttester is Trusted. Accept RA.")
-    else:
-        print("\nAttester is Untrusted. Reject RA.")
-        sys.exit()
+    host, port = resolve_attester_address(args.settings)
+    reference = load_reference(args.reference)
+    verifier = default_verifier()
+    print(f"[config] attester = {host}:{port}, verifier = {type(verifier).__name__}")
 
-    if input("\nDisplay TD Event Log? (y/N): ").strip().lower() == "y":
-        print("\n[TD Event Log]")
-        print(result["tdeventlog"].decode("utf-8", errors="replace"))
+    with AttestedConnection(host, port) as conn:
+        print(f"[tls] {conn.tls.get_protocol_version_name()}, cipher = {conn.tls.get_cipher_name()}")
+        print(f"[tls] cb          = {conn.channel_binding.hex()}")
+        print(f"[tls] spki_sha256 = {conn.peer_spki_sha256.hex()}")
 
-    if input("Display IMA runtime measurements? (y/N): ").strip().lower() == "y":
-        print("\n[IMA Runtime Measurements]")
-        print(result["ima_log"].decode("utf-8", errors="replace"))
+        evidence = fetch_evidence(conn)
+        print(f"[evidence] quote = {len(evidence.quote)} bytes, "
+              f"event_log = {len(evidence.event_log)} bytes, ima_log = {len(evidence.ima_log)} chars")
+
+        result = appraise_evidence(evidence, verifier, reference)
+        print_result(result)
+
+        # 理由は decide() がログ (WARNING) に出す
+        if not decide(result, conn.channel_binding, conn.peer_spki_sha256):
+            print("Attester is Untrusted. Not sending anything; closing the connection.")
+            return 1
+        print("Attester is Trusted and bound to this TLS connection.")
+
+        # 検証した同じ接続でアプリ通信を続ける
+        x, y = 100, 200
+        r = call_add_api(conn, x, y)
+        print(f"Secure Add Result: {x} + {y} = {r}  (request #{conn.requests_sent} on the same TLS connection)")
+    return 0
 
 
 if __name__ == "__main__":
-    ATTESTER_URL = resolve_attester_url()
-    print(f"[config] ATTESTER_URL = {ATTESTER_URL}")
-
-    do_RA()
-
-    # サンプル秘密計算リクエスト関数
-    x, y = 100, 200
-    r = call_add_api(x, y)
-    print(f"Secure Add Result: {x} + {y} = {r}")
+    sys.exit(main())

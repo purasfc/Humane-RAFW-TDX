@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import logging
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
@@ -80,6 +81,8 @@ if __name__ == "__main__":
     parser.add_argument("--cert", help="TLS 証明書 (PEM)。省略時は自己署名証明書を生成する")
     parser.add_argument("--key", help="TLS 秘密鍵 (PEM)。--cert と一緒に指定する")
     args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     if bool(args.cert) != bool(args.key):
         parser.error("--cert and --key must be given together")

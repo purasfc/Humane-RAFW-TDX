@@ -1,5 +1,7 @@
 import asyncio
 import hashlib
+import itertools
+import logging
 from typing import Any
 import OpenSSL
 import h11
@@ -22,6 +24,7 @@ def test_endpoint(data: dict):
     return {"received_data": data}
     
 EXPORTER_LABEL = b"EXPORTER-Channel-Binding"
+logger = logging.getLogger("attester.asgi")
 CERT_DIR = Path(__file__).resolve().parent / "certs"
 
 def make_server_context(certs_path: str, key_path: str) -> SSL.Context:
@@ -110,29 +113,35 @@ class ConnectionHandler:
                  app,
                  ssl_ctx: SSL.Context,
                  handshake_timeout: float = 5.0,
-                 keep_alive_timeout: float = 5.0,
+                 keep_alive_timeout: float = 60.0,
                  request_timeout: float = 5.0,
                  ):
         self.app = app
         self.ssl_context = ssl_ctx
         # TLS ハンドシェイク完了までの待ち時間
         self.handshake_timeout = handshake_timeout
-        # 前のレスポンス送信後、次のリクエストが来るまでのアイドル待ち時間
+        # 前のレスポンス送信後、次のリクエストが来るまでのアイドル待ち時間。
+        # RP は /attest の後に quote を検証 (QVL は collateral 取得を含む) してから
+        # 同じ接続で次のリクエストを送るので、その時間より長くしておく
         self.keep_alive_timeout = keep_alive_timeout
         # リクエストの途中（ヘッダ/ボディ受信中）でデータが途切れた場合の待ち時間
         self.request_timeout = request_timeout
+        self._conn_ids = itertools.count(1)
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         # 接続ごとに TLS / h11 / ASGI の状態を新しく作る
+        conn_id = next(self._conn_ids)
         ssl_conn = SSL.Connection(self.ssl_context, None)
         ssl_conn.set_accept_state()
         tls_terminal = TLSTerminal(ssl_conn, reader, writer)
         conn = h11.Connection(h11.SERVER)
         asgi = ASGI(self.app, conn, tls_terminal, writer)
         peer = writer.get_extra_info("peername")
+        logger.info("conn=%d accepted from %s", conn_id, peer)
 
         request: h11.Request | None = None
         body = bytearray()
+        request_count = 0
         try:
             await tls_terminal.handshake(self.handshake_timeout)
             try:
@@ -144,13 +153,14 @@ class ConnectionHandler:
             # TLS 層で実際に使った証明書から SPKI ハッシュを取る
             spki_sha256 = spki_sha256_of_local_cert(ssl_conn)
             attestation = {"channel_binding": cb, "spki_sha256": spki_sha256}
+            logger.info("conn=%d TLS handshake done (%s), cb=%s",
+                        conn_id, ssl_conn.get_protocol_version_name(), cb.hex())
             while True:
                 event = conn.next_event()
 
                 if isinstance(event, h11.Request):
                     request = event
-                    print(f"Received request: {request.method.decode()} {request.target.decode()}")
-                    print(f"event: {type(event)} headers: {request.headers}")
+                    logger.debug("conn=%d request headers: %s", conn_id, request.headers)
                 elif isinstance(event, h11.Data):
                     body += event.data
                 elif isinstance(event, h11.ConnectionClosed):
@@ -166,7 +176,7 @@ class ConnectionHandler:
                     try:
                         data = await tls_terminal.receive(timeout)
                     except asyncio.TimeoutError:
-                        print(f"{'Keep-alive' if idle else 'Request'} timeout: {peer}")
+                        logger.info("conn=%d %s timeout", conn_id, "keep-alive" if idle else "request")
                         break
                     except ConnectionError:
                         data = b""  # h11 に EOF を通知
@@ -174,7 +184,9 @@ class ConnectionHandler:
                 elif isinstance(event, h11.EndOfMessage):
                     if request is None:
                         return
-                    print(f"End of message for request: {request.method.decode()} {request.target.decode()}")
+                    request_count += 1
+                    logger.info("conn=%d request #%d: %s %s", conn_id, request_count,
+                                request.method.decode(), request.target.decode())
                     await asgi.run(request, bytes(body), attestation)
 
                     # 双方のメッセージが完了していれば次のリクエストを待つ (keep-alive)。
@@ -186,16 +198,17 @@ class ConnectionHandler:
                         continue
                     break
         except h11.RemoteProtocolError as e:
-            print(f"Protocol error from {peer}: {e}")
+            logger.warning("conn=%d protocol error: %s", conn_id, e)
         except asyncio.TimeoutError:
-            print(f"Handshake timeout: {peer}")
+            logger.warning("conn=%d handshake timeout", conn_id)
         except (SSL.Error, ConnectionError) as e:
-            print(f"Connection error from {peer}: {e!r}")
+            logger.warning("conn=%d connection error: %r", conn_id, e)
         finally:
             try:
                 await tls_terminal.close()
             except (SSL.Error, ConnectionError, OSError):
                 writer.close()
+            logger.info("conn=%d closed after %d request(s)", conn_id, request_count)
 
 class ASGI:
     def __init__(self, app, connection: h11.Connection, tls_terminal: TLSTerminal, writer: asyncio.StreamWriter):
@@ -228,7 +241,7 @@ class ASGI:
 
     async def send(self, message: dict[str, Any]):
         # Handle sending messages to the client
-        print(f"Sending message: {message}")
+        logger.debug("Sending message: %s", message)
         if message["type"] == "http.response.start":
             status_code = message["status"]
             headers = [(k, v) for k, v in message.get("headers", [])]
@@ -243,7 +256,7 @@ class ASGI:
 
     async def receive(self) -> dict[str, Any]:
         # Handle receiving messages from the client
-        print(f"Receiving message: {self.messages}")
+        logger.debug("Receiving message: %s", self.messages)
         if self.messages:
             return self.messages.pop(0)
         return {"type": "http.disconnect"}
