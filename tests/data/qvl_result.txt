@@ -1,0 +1,6 @@
+wrapper_ret                  : 0
+dcap_ret                     : 0x0
+quote_verification_result    : 0x0 (OK)
+collateral_expiration_status : 0
+supplemental_data            : 1136 bytes
+POLICY: ACCEPT (OK)
