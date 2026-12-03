@@ -1,10 +1,12 @@
 import asyncio
+import hashlib
 from typing import Any
 import OpenSSL
 import h11
 from OpenSSL import SSL
 import fastapi
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from pathlib import Path
 
 
@@ -34,6 +36,17 @@ def make_server_context(certs_path: str, key_path: str) -> SSL.Context:
     print(ctx)
 
     return ctx
+
+def spki_sha256_of_local_cert(ssl_conn: SSL.Connection) -> bytes:
+    """この TLS 接続でサーバーが提示した証明書の SHA256(SPKI DER) を返す。"""
+    cert = ssl_conn.get_certificate(as_cryptography=True)
+    if cert is None:
+        raise SSL.Error("no local certificate on TLS connection")
+    spki = cert.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return hashlib.sha256(spki).digest()
 
 class TLSTerminal:
     def __init__(self, ssl_conn: SSL.Connection, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -128,6 +141,9 @@ class ConnectionHandler:
                 return
             if not cb or len(cb) != 32:
                 return
+            # TLS 層で実際に使った証明書から SPKI ハッシュを取る
+            spki_sha256 = spki_sha256_of_local_cert(ssl_conn)
+            attestation = {"channel_binding": cb, "spki_sha256": spki_sha256}
             while True:
                 event = conn.next_event()
 
@@ -159,7 +175,7 @@ class ConnectionHandler:
                     if request is None:
                         return
                     print(f"End of message for request: {request.method.decode()} {request.target.decode()}")
-                    await asgi.run(request, bytes(body), cb)
+                    await asgi.run(request, bytes(body), attestation)
 
                     # 双方のメッセージが完了していれば次のリクエストを待つ (keep-alive)。
                     # Connection: close 指定や HTTP/1.0 の場合は h11 が MUST_CLOSE にするので閉じる
@@ -188,7 +204,7 @@ class ASGI:
         self.tls_terminal = tls_terminal
         self.writer = writer
 
-    async def run(self, request, body, cb):
+    async def run(self, request, body, attestation: dict[str, bytes]):
         self.scope = {
             "type": "http",
             "asgi": {"version": "3.0"},
@@ -202,7 +218,7 @@ class ASGI:
             "query_string": b"",
             "client": self.writer.get_extra_info("peername"),
             "server": self.writer.get_extra_info("sockname"),
-            "extensions": {"attestation": {"channel_binding": cb}},
+            "extensions": {"attestation": dict(attestation)},
         }
         self.messages: list[dict[str, Any]] = [
             {"type": "http.request", "body": body, "more_body": False}

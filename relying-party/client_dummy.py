@@ -1,4 +1,4 @@
-import socket, hashlib, json
+import socket, hashlib, json, base64
 from OpenSSL import SSL
 from cryptography.hazmat.primitives import serialization
 from quote_parse import extract_report_data
@@ -40,6 +40,17 @@ while True:
 
 data = json.loads(resp.split(b"\r\n\r\n", 1)[1])
 quote = bytes.fromhex(data["quote"])
+event_log = base64.b64decode(data["event_log"])
+ima_log: str = data["ima_log"]
+
+# ログは受け取れたことだけ表示する (検証は RTMR 再計算で別途行う)
+print(f"event_log: {len(event_log)} bytes")
+print(f"ima_log: {len(ima_log)} chars, {ima_log.count(chr(10))} lines")
+
+# attester が REPORTDATA に使った SPKI ハッシュと、こちらで計算したものの比較 (確認用)
+print("attester spki_sha256:", data["spki_sha256"])
+print("client   spki_sha256:", pubkey_hash.hex())
+print("spki match:", data["spki_sha256"] == pubkey_hash.hex())
 
 # 3. quote v4 の offset 568..632 が REPORTDATA
 actual = extract_report_data(quote)
