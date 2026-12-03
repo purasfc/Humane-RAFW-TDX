@@ -1,31 +1,24 @@
+"""pyOpenSSL (memory BIO) + h11 による TLS 終端と、最小限の ASGI (HTTP/1.1) サーバー。
+
+ハンドシェイク直後に cb (RFC 9266 tls-exporter) とサーバー証明書の SHA256(SPKI) を取り出し、
+scope["extensions"]["attestation"] でアプリに渡す。
+"""
+
 import asyncio
 import hashlib
 import itertools
 import logging
 from typing import Any
-import OpenSSL
+from urllib.parse import unquote
+
 import h11
-from OpenSSL import SSL
-import fastapi
-from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from pathlib import Path
+from OpenSSL import SSL
 
-
-app = fastapi.FastAPI()
-
-@app.get("/")
-def root():
-    return "Hello, World!"
-
-@app.post("/test")
-def test_endpoint(data: dict):
-    # expecting data to be a dictionary with a "message" key
-    return {"received_data": data}
-    
 EXPORTER_LABEL = b"EXPORTER-Channel-Binding"
+DEFAULT_MAX_BODY_SIZE = 1024 * 1024  # 1 MiB
 logger = logging.getLogger("attester.asgi")
-CERT_DIR = Path(__file__).resolve().parent / "certs"
+
 
 def make_server_context(certs_path: str, key_path: str) -> SSL.Context:
     ctx = SSL.Context(SSL.TLS_SERVER_METHOD)
@@ -36,9 +29,32 @@ def make_server_context(certs_path: str, key_path: str) -> SSL.Context:
 
     ctx.set_options(SSL.OP_NO_TICKET)
     ctx.set_options(SSL.OP_NO_COMPRESSION)
-    print(ctx)
 
     return ctx
+
+
+def split_target(target: bytes) -> tuple[str, bytes, bytes]:
+    """リクエストターゲットを (path, raw_path, query_string) に分ける。
+
+    path はパーセントデコード済みの str (UTF-8 として解釈)、raw_path は query を除いた元のバイト列。
+    h11 はターゲットを ASCII の可視文字に限っているので ascii でデコードできる。
+    """
+    raw_path, _, query_string = target.partition(b"?")
+    return unquote(raw_path.decode("ascii")), raw_path, query_string
+
+
+def content_length(request: h11.Request) -> int | None:
+    for name, value in request.headers:
+        if name == b"content-length":
+            return int(value)  # h11 が形式を検証済み
+    return None
+
+
+def simple_response(status: int, body: bytes, close: bool) -> list[h11.Event]:
+    headers = [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", str(len(body)))]
+    if close:
+        headers.append(("Connection", "close"))
+    return [h11.Response(status_code=status, headers=headers), h11.Data(data=body), h11.EndOfMessage()]
 
 def spki_sha256_of_local_cert(ssl_conn: SSL.Connection) -> bytes:
     """この TLS 接続でサーバーが提示した証明書の SHA256(SPKI DER) を返す。"""
@@ -115,6 +131,7 @@ class ConnectionHandler:
                  handshake_timeout: float = 5.0,
                  keep_alive_timeout: float = 60.0,
                  request_timeout: float = 5.0,
+                 max_body_size: int = DEFAULT_MAX_BODY_SIZE,
                  ):
         self.app = app
         self.ssl_context = ssl_ctx
@@ -126,6 +143,8 @@ class ConnectionHandler:
         self.keep_alive_timeout = keep_alive_timeout
         # リクエストの途中（ヘッダ/ボディ受信中）でデータが途切れた場合の待ち時間
         self.request_timeout = request_timeout
+        # リクエストボディの上限 (バイト)。超えたら 413 を返して接続を閉じる
+        self.max_body_size = max_body_size
         self._conn_ids = itertools.count(1)
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -135,7 +154,7 @@ class ConnectionHandler:
         ssl_conn.set_accept_state()
         tls_terminal = TLSTerminal(ssl_conn, reader, writer)
         conn = h11.Connection(h11.SERVER)
-        asgi = ASGI(self.app, conn, tls_terminal, writer)
+        asgi = ASGI(self.app, conn, tls_terminal, writer, conn_id)
         peer = writer.get_extra_info("peername")
         logger.info("conn=%d accepted from %s", conn_id, peer)
 
@@ -161,8 +180,17 @@ class ConnectionHandler:
                 if isinstance(event, h11.Request):
                     request = event
                     logger.debug("conn=%d request headers: %s", conn_id, request.headers)
+                    # Content-Length が上限を超えていれば、ボディを読む前に断る
+                    length = content_length(request)
+                    if length is not None and length > self.max_body_size:
+                        await self._reject_too_large(conn, tls_terminal, conn_id, request, length)
+                        break
                 elif isinstance(event, h11.Data):
                     body += event.data
+                    # Content-Length の無い (chunked の) ボディは、溜まった量で判定する
+                    if len(body) > self.max_body_size:
+                        await self._reject_too_large(conn, tls_terminal, conn_id, request, len(body))
+                        break
                 elif isinstance(event, h11.ConnectionClosed):
                     break
                 elif event is h11.PAUSED:
@@ -187,7 +215,8 @@ class ConnectionHandler:
                     request_count += 1
                     logger.info("conn=%d request #%d: %s %s", conn_id, request_count,
                                 request.method.decode(), request.target.decode())
-                    await asgi.run(request, bytes(body), attestation)
+                    if not await asgi.run(request, bytes(body), attestation):
+                        break  # レスポンスの途中でアプリが失敗した。続きを送れないので閉じる
 
                     # 双方のメッセージが完了していれば次のリクエストを待つ (keep-alive)。
                     # Connection: close 指定や HTTP/1.0 の場合は h11 が MUST_CLOSE にするので閉じる
@@ -210,25 +239,42 @@ class ConnectionHandler:
                 writer.close()
             logger.info("conn=%d closed after %d request(s)", conn_id, request_count)
 
+    async def _reject_too_large(self, conn: h11.Connection, tls_terminal: "TLSTerminal",
+                                conn_id: int, request: h11.Request | None, size: int) -> None:
+        target = request.target.decode() if request is not None else "?"
+        logger.warning("conn=%d request body too large (%d > %d bytes): %s; responding 413 and closing",
+                       conn_id, size, self.max_body_size, target)
+        for event in simple_response(413, b"Payload Too Large", close=True):
+            await tls_terminal.send(conn.send(event))
+
+
 class ASGI:
-    def __init__(self, app, connection: h11.Connection, tls_terminal: TLSTerminal, writer: asyncio.StreamWriter):
+    def __init__(self, app, connection: h11.Connection, tls_terminal: TLSTerminal,
+                 writer: asyncio.StreamWriter, conn_id: int = 0):
         self.app = app
         self.connection = connection
         self.tls_terminal = tls_terminal
         self.writer = writer
+        self.conn_id = conn_id
 
-    async def run(self, request, body, attestation: dict[str, bytes]):
+    async def run(self, request: h11.Request, body: bytes, attestation: dict[str, bytes]) -> bool:
+        """1 リクエストをアプリに渡す。接続を続けて使えるなら True、閉じるべきなら False を返す。
+
+        アプリが例外を投げた場合、レスポンス開始前なら 500 を返し (接続は続けられる)、
+        開始後なら続きを送れないので False を返す。どちらも例外はここで止め、詳細はログにだけ出す。
+        """
+        path, raw_path, query_string = split_target(request.target)
         self.scope = {
             "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": request.http_version.decode(),
             "method": request.method.decode(),
             "scheme": "https",
-            "path": request.target.decode(),
-            "raw_path": request.target,
+            "path": path,
+            "raw_path": raw_path,
+            "query_string": query_string,
             "root_path": "",
             "headers": [(k, v) for k, v in request.headers],
-            "query_string": b"",
             "client": self.writer.get_extra_info("peername"),
             "server": self.writer.get_extra_info("sockname"),
             "extensions": {"attestation": dict(attestation)},
@@ -236,27 +282,37 @@ class ASGI:
         self.messages: list[dict[str, Any]] = [
             {"type": "http.request", "body": body, "more_body": False}
         ]
+        self.response_started = False
 
-        await self.app(self.scope, self.receive, self.send)
+        try:
+            await self.app(self.scope, self.receive, self.send)
+        except Exception:
+            logger.exception("conn=%d exception in ASGI application (%s %s)",
+                             self.conn_id, self.scope["method"], self.scope["path"])
+            if self.response_started:
+                return False
+            try:
+                for event in simple_response(500, b"Internal Server Error", close=False):
+                    await self.tls_terminal.send(self.connection.send(event))
+            except h11.LocalProtocolError:
+                return False
+        return True
 
     async def send(self, message: dict[str, Any]):
-        # Handle sending messages to the client
-        logger.debug("Sending message: %s", message)
+        logger.debug("conn=%d sending message: %s", self.conn_id, message)
         if message["type"] == "http.response.start":
             status_code = message["status"]
             headers = [(k, v) for k, v in message.get("headers", [])]
             response = h11.Response(status_code=status_code, headers=headers)
+            self.response_started = True
             await self.tls_terminal.send(self.connection.send(response))
         elif message["type"] == "http.response.body":
             body = message.get("body", b"")
             await self.tls_terminal.send(self.connection.send(h11.Data(data=body)))
             if not message.get("more_body", False):
                 await self.tls_terminal.send(self.connection.send(h11.EndOfMessage()))
-        
 
     async def receive(self) -> dict[str, Any]:
-        # Handle receiving messages from the client
-        logger.debug("Receiving message: %s", self.messages)
         if self.messages:
             return self.messages.pop(0)
         return {"type": "http.disconnect"}
@@ -267,22 +323,17 @@ class Server:
                  host: str,
                  port: int,
                  ssl_context: SSL.Context,
-                 app: fastapi.FastAPI = app,
+                 app,
+                 **handler_options,
                  ):
+        """handler_options は ConnectionHandler に渡す (max_body_size, keep_alive_timeout など)。"""
         self.host, self.port = host, port
         self.app = app
         self.ssl_context = ssl_context
+        self.handler_options = handler_options
 
     async def start(self):
-        handler = ConnectionHandler(self.app, self.ssl_context)
+        handler = ConnectionHandler(self.app, self.ssl_context, **self.handler_options)
         self.server = await asyncio.start_server(handler.handle, self.host, self.port)
         async with self.server:
             await self.server.serve_forever()
-
-if __name__ == "__main__":
-    ssl_context = make_server_context(
-        certs_path=(CERT_DIR / "server.crt"),
-        key_path=(CERT_DIR / "server.key")
-        )
-    server = Server(host="127.0.0.1", port=8000, ssl_context=ssl_context, app=app)
-    asyncio.run(server.start())

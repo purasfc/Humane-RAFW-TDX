@@ -7,7 +7,7 @@ import logging
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
-from asgi_server import Server, make_server_context
+from asgi_server import DEFAULT_MAX_BODY_SIZE, Server, make_server_context
 from cert_gen import generate_tls_cert
 from log_source import LogSource, default_log_source
 from quote_source import QuoteSource, default_quote_source
@@ -67,17 +67,12 @@ def add(req: AddRequest):
     }
 
 
-@app.get("/test")
-def test(request: Request):
-    cb: bytes = request.scope["extensions"]["attestation"]["channel_binding"]
-    print(cb)
-    return {"channel_binding" : cb.hex()}
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cert", help="TLS 証明書 (PEM)。省略時は自己署名証明書を生成する")
     parser.add_argument("--key", help="TLS 秘密鍵 (PEM)。--cert と一緒に指定する")
+    parser.add_argument("--max-body-size", type=int, default=DEFAULT_MAX_BODY_SIZE,
+                        help=f"リクエストボディの上限 (バイト、既定 {DEFAULT_MAX_BODY_SIZE})。超えると 413")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -100,6 +95,7 @@ if __name__ == "__main__":
     logger.info("TLS cert: %s", cert_path)
     logger.info("quote source: %s", type(quote_source).__name__)
     logger.info("log source: %s", type(log_source).__name__)
+    logger.info("max request body: %d bytes", args.max_body_size)
 
-    server = Server(host="127.0.0.1", port=8000, ssl_context=ctx, app=app)
+    server = Server(host="127.0.0.1", port=8000, ssl_context=ctx, app=app, max_body_size=args.max_body_size)
     asyncio.run(server.start())

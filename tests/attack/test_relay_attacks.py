@@ -7,16 +7,14 @@ h11 / pyOpenSSL / FastAPI が必要なので attester の venv で実行する:
     attester/.venv/bin/python -m unittest discover -s tests -v
 """
 
-import asyncio
 import os
 import sys
-import tempfile
-import threading
 import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "attester"))
 sys.path.insert(0, str(ROOT / "relying-party"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,46 +28,15 @@ except ImportError as e:
     MISSING_DEPS = f"attack tests need the attester venv: {e}"
 
 
-class InProcessAttester:
-    """本物の attester (asgi_server.ConnectionHandler + api.app) を別スレッドのイベントループで起動する。"""
+def start_attester():
+    """本物の attester (asgi_server.ConnectionHandler + api.app) を空いているポートで起動する。"""
+    # このテストはダミーの quote/ログを前提にする (TDX 実機上でも)
+    os.environ["ATTESTER_QUOTE_SOURCE"] = "dummy"
+    os.environ["ATTESTER_LOG_SOURCE"] = "dummy"
+    import api
+    from inprocess_server import InProcessServer
 
-    def __init__(self):
-        # このテストはダミーの quote/ログを前提にする (TDX 実機上でも)
-        os.environ["ATTESTER_QUOTE_SOURCE"] = "dummy"
-        os.environ["ATTESTER_LOG_SOURCE"] = "dummy"
-        import api
-        import asgi_server
-        from cert_gen import generate_tls_cert
-
-        self._tmp = tempfile.TemporaryDirectory()
-        priv_pem, cert_pem, _ = generate_tls_cert()
-        cert_path, key_path = Path(self._tmp.name, "cert.pem"), Path(self._tmp.name, "key.pem")
-        cert_path.write_bytes(cert_pem)
-        key_path.write_bytes(priv_pem)
-        ctx = asgi_server.make_server_context(str(cert_path), str(key_path))
-        handler = asgi_server.ConnectionHandler(api.app, ctx)
-
-        self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, name="attester", daemon=True)
-        self._thread.start()
-        fut = asyncio.run_coroutine_threadsafe(asyncio.start_server(handler.handle, "127.0.0.1", 0), self._loop)
-        self._server = fut.result(timeout=5)
-        self.address: tuple[str, int] = self._server.sockets[0].getsockname()[:2]
-
-    async def _shutdown(self) -> None:
-        self._server.close()
-        # keep-alive 待ちの接続ハンドラが残っていれば止める
-        tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-    def stop(self) -> None:
-        asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop).result(timeout=5)
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        self._thread.join(timeout=5)
-        self._loop.close()
-        self._tmp.cleanup()
+    return InProcessServer(api.app)
 
 
 @unittest.skipIf(MISSING_DEPS, MISSING_DEPS)
@@ -86,7 +53,7 @@ class RelayAttackTest(unittest.TestCase):
         cls.RelayProxy, cls.DummyVerifier = RelayProxy, DummyVerifier
         with open(ROOT / "relying-party" / "reference_template.toml", "rb") as f:
             cls.reference = tomllib.load(f)
-        cls.attester = InProcessAttester()
+        cls.attester = start_attester()
 
     @classmethod
     def tearDownClass(cls):
