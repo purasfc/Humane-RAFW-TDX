@@ -1,6 +1,7 @@
 fastapi>=0.110.0
-uvicorn[standard]>=0.29.0
 cryptography>=41.0.0
+pyOpenSSL>=24.3.0
+h11>=0.14.0
 
 # build-time only
 pyinstaller
