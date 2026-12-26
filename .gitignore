@@ -10,3 +10,11 @@ attester.spec
 dist/
 build/
 .claude
+uv.lock
+attester/certs/server.crt
+attester/certs/server.key
+# GCP の TDX VM の環境情報 (テストでは使わない)
+tests/data/gcp/ima_ascii.txt
+tests/data/gcp/ima_files.txt
+tests/data/gcp/kernel.txt
+tests/data/gcp/tdeventlog.txt

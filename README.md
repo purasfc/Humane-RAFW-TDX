@@ -2,6 +2,8 @@
 (日本語での説明は後半にあります/Japanese version is below)
 (For the old instructions regarding Ubuntu 26.04 and earlier, please refer to README_OLD.md. / Ubuntu 26.04以前を使用する古い手順についてはREADME_OLD.mdを参照してください)
 
+> **Note (post-handshake attestation branch):** This branch replaces the nonce + certificate-pinning protocol with post-handshake attestation over a single TLS 1.3 connection (REPORTDATA = SHA512(cb || SHA256(SPKI) || SHA256(ima_log)), cb = RFC 9266 tls-exporter), and adds CCEL replay of RTMR[0]-[2] and an attester-binary measurement in RTMR[3]. The English sections below still describe the original protocol; see the Japanese section "本ブランチの方式（post-handshake attestation）" and [docs/rtmr3_and_ima_log.md](docs/rtmr3_and_ima_log.md) for the current design.
+
 This repository stores the code and resources for an RA framework (RAFW) that makes it easy to perform Intel TDX's DCAP-based Remote Attestation (RA) in its complete, officially-intended form — with verification collateral (collateral) cached on a PCCS caching server — at a "humane" level of difficulty.
 
 However, this repository assumes a scenario in which a TDX environment is built on a bare-metal machine, a TD is run on top of it, and RA is performed against that TD. In particular, please note that it is fundamentally incompatible with attestation on TDX VM instances in Azure.
@@ -937,11 +939,11 @@ The contents of this repository are developed by the same developer, partly reus
 
 * SGXと異なりCVMであるTDXでは動かせるワークロードの自由度が非常に高いため、本リポジトリの内容は基本的にPythonで実装しています。また、検証側コードはSGXと共通のQvLを用いますが、こちらもFFIによりPythonから操作できるようになっています。いずれにせよ、旧EPID-RAの公式サンプルにあったmsgioのような致命的なオーバーヘッドを抱えた通信用関数により頭を悩まされる事はありません。
 
-* 本リポジトリでは、Relying Party（RP）とAttesterの暗号通信方式としてAttested-TLSを採用しています。具体的には、ホスト名検証なしの証明書ピンニングを採用し、RPとAttesterでTLSハンドシェイクしReport Dataでの中間者攻撃対策及び鮮度対策も行いながら暗号通信路を確立する事で、通信相手が真にRA済みのTEE内ワークロードである事を保証できるようになっています。このような実装は公式のDCAP-RAサンプルには存在しないため、暗号通信路実装の手間の大幅な削減を行う事ができます。
+* 本リポジトリでは、Relying Party（RP）とAttesterの暗号通信方式として、post-handshake attestationを採用しています。RPとAttesterでTLS 1.3のハンドシェイクを行った後、その接続のchannel binding（RFC 9266のtls-exporter）とサーバ証明書の公開鍵（SPKI）のハッシュをReport Dataに入れたQuoteを同じ接続上で受け取り、検証に成功した場合のみ、同じTLS接続のままアプリケーション通信を続けます。Quoteがその接続そのものに結び付くため、中継（リレー）攻撃や中間者攻撃を防ぎ、鮮度も保証されます。詳細は後述の「本ブランチの方式（post-handshake attestation）」を参照してください。
 
 * RPは、TOMLファイル（reference.toml）の中身を設定する事で、期待する測定値（リファレンス測定値）の指定や、その他どのような条件であれば受理するかといった指定をきめ細やかに行う事ができます。これにより、受理すべきAttesterの条件を高粒度に設定する事ができます。
 
-* Quote及び補足情報（Supplemental Data）の中身をラベル付きで表示する事で、検証対象TDの実態をより把握しやすくしています。また、TD Quoteはバージョン4（`sgx_quote_4.h`準拠）とバージョン5（`sgx_quote_5.h`）の双方に対応しています。
+* Quote及び補足情報（Supplemental Data）の中身をラベル付きで表示する事で、検証対象TDの実態をより把握しやすくしています。なお、TD Quoteはバージョン4（`sgx_quote_4.h`準拠）に対応しています（post-handshake attestation化に伴いQuoteの読み出しを作り直したため、バージョン5には現在対応していません）。
 
 * Verifierとしての機能は、RP側が兼ねる設計にしています。これにより、第三者検証機関を信頼しなければならない必要性を無くし、より信頼可能範囲を小さくする事ができます。
 
@@ -1554,6 +1556,59 @@ Attester（TDX）マシンにて実施する。
     ```
     成功するとTD Quoteの作成まで成功する。RTMR2/3にExtendできないのは、Ubuntu 24.04がデフォルトで使用しているLinuxカーネルのバージョン時点で抱えている不具合である。カーネルをアップグレードし、6.16以降にすればExtendできるようになるが、ここではその手順は割愛する。
 
+## 本ブランチの方式（post-handshake attestation）
+このブランチでは、元のHumane-RAFW-TDXの「nonceを送ってQuoteを受け取り、証明書をピン留めして別の接続でアプリ通信を行う」方式を、post-handshake attestationに置き換えています。
+
+### 通信の流れ
+1. RPはAttesterとTLS 1.3で接続する。サーバ証明書はPKIでは検証しない（正当性はQuoteで確認する）。
+2. ハンドシェイク直後に、RPとAttesterはそれぞれ次の2つを取り出す。
+    * `cb`：RFC 9266のtls-exporter（ラベル`EXPORTER-Channel-Binding`、32バイト）。接続ごとに異なる値になる。
+    * `SHA256(SPKI)`：Attesterが実際にTLSで使った証明書の公開鍵のハッシュ。RPは受け取った証明書から計算する。
+3. RPは同じ接続で`GET /attest`を送る。Attesterは次のReport Dataを入れたQuoteを取得し、QuoteとCCEL（TDイベントログ）を返す。
+    ```
+    REPORTDATA = SHA512(cb || SHA256(SPKI))
+    ```
+4. RPはQuoteと付随するログを検証し（`appraise_evidence()`）、Report Dataがこの接続の`cb`・`SPKI`から計算した値と一致するかを確かめる（`decide()`）。
+5. 両方に成功した場合のみ、**同じTLS接続のまま**`POST /add`を送る（HTTP/1.1のkeep-alive）。失敗した場合は何も送らずに接続を閉じる。
+
+`cb`は接続ごとに異なるため、nonceを使わなくても鮮度が保証されます。また、中継者が自分の接続の`cb`と`SPKI`でReport Dataを作り直すとQuoteの署名が壊れるため、QvLの検証で拒否されます。
+
+### RPの検証内容
+| 対象 | 確認方法 |
+|---|---|
+| Quoteの署名とTCB | QvLで検証する。`wrapper_ret`・`dcap_ret`が0でなければ拒否する（エラー名も表示する）。TCB statusは`reference.toml`の`[policy]`に従って許否を決める |
+| Supplemental Data | SMT、TCB Evaluation Dataset Number、Security Advisoryのリストを`[policy]`と照合する |
+| MRTD・MRSEAM・MRSIGNERSEAM・RTMR[0]〜[3]など | `reference.toml`の`[measurements]`と比較する（`"none"`の項目は比較しない） |
+| CCEL（TDイベントログ） | CCELのイベントを順にExtendし直してRTMR[0]〜[2]を再計算し、Quoteの値と照合する |
+| TLS接続との結び付き | Report Dataを`SHA512(cb \|\| SHA256(SPKI))`と比較する |
+
+### IMAログの扱い
+GCPのTDX VM（カーネル7.0.0-1018-gcp）で確認したところ、IMAはvTPMのPCR 10にのみExtendし、RTMRにはExtendしません（初めて実行するプログラムの前後でQuoteを取得すると、IMAの記録は412件から413件に増えた一方、RTMR[0]〜[3]は変化しませんでした）。そのため、IMAログをRTMRと照合する事はできません。
+
+そのため、AttesterはIMAログを返さず、RPも扱いません。
+
+### 元のHumaneからの主な変更点
+| 項目 | 元のHumane | このブランチ |
+|---|---|---|
+| 鮮度 | RPが送る32バイトのnonce | TLS接続の`cb`（nonceは廃止） |
+| Report Data | `SHA256(証明書PEM) \|\| SHA256(nonce \|\| tdeventlog \|\| ima_log)` | `SHA512(cb \|\| SHA256(SPKI))`（ログは含めない） |
+| IMAログ | 返してReport Dataで結び付ける | 返さない |
+| 通信 | `POST /attest`で検証した後、ピン留めした証明書で別の接続を張って`/add` | 1本のTLS 1.3接続で`GET /attest`→検証→`POST /add` |
+| TDイベントログ | `tdeventlog`コマンドの出力（テキスト）を表示するだけ | CCEL（バイナリ）からRTMR[0]〜[2]を再計算して照合 |
+| 検証の構造 | `rp_client.py`の`appraise_quote()`に全て | `appraise_evidence()`（Verifier役）と`decide()`（Relying Party役）に分離 |
+| Attesterのサーバ | uvicorn（`0.0.0.0:8443`） | 接続ごとの`cb`を取り出せる自作のASGIサーバ（`asgi_server.py`、`127.0.0.1:8000`） |
+
+主なファイル構成は以下の通りです。
+* `relying-party/rp_client.py`：TLS接続と通信（`AttestedConnection`、`run_session()`）
+* `relying-party/appraisal.py`：`appraise_evidence()`と`decide()`、Supplemental Dataの解析
+* `relying-party/event_log.py`：CCELの解析とRTMR[0]〜[2]の再計算
+* `relying-party/quote_parse.py`：Quote（バージョン4）の解析
+* `relying-party/verifier.py`、`relying-party/qvl_errors.py`：QvLの呼び出し（ダミーとの切り替え）とエラー名
+* `attester/api.py`、`attester/asgi_server.py`：`/attest`・`/add`と、TLS終端・ASGIサーバ
+* `attester/quote_source.py`、`attester/log_source.py`：QuoteとログのTDX実機・ダミーの切り替え
+* `tests/`：単体テスト、GCPのTDX VMで取得したデータ（`tests/data/gcp/`）
+    * `tests/data/`のQuoteはGCPのTDX VMで取得した実機のもので、PCK証明書（ホストのプラットフォーム識別子であるPPIDや`platform_instance_id`を含む）が入っています。署名があるため伏せる事はできませんが、秘密情報は含みません。
+
 ## RAフレームワークの準備と実行
 実際に本リポジトリの提供するフレームワークを用いてTDX RAを行うための手順を説明します。
 
@@ -1695,7 +1750,12 @@ Attester（TDX）マシンにて実施する。
     ```sh
     cp settings_template.toml settings.toml
     ```
-    `settings.toml`内には現状ではAttesterのURLを設定する行のみが存在する。実際のAttesterのURLに合わせて適宜変更する。
+    `settings.toml`内には現状ではAttesterのURLを設定する行のみが存在する。実際のAttesterのURLに合わせて適宜変更する。  
+    Attesterは`127.0.0.1:8000`で待ち受けるため、RPを同じTD内で動かす場合は`https://127.0.0.1:8000/`とする。
+    ```toml
+    [network]
+    attester_url = "https://127.0.0.1:8000/"
+    ```
 
 ### Attester側の実行
 * `attester`側のvenvに入った状態で、TD内の本リポジトリの`attester`フォルダで以下のコマンドを実行する。
@@ -1711,136 +1771,75 @@ Attester（TDX）マシンにて実施する。
     ```
 
 ### 実行例
-#### Attester
+RP側では、以下の形式で検証結果が表示されます（値は`...`で省略）。
+
 ```
-INFO:     Started server process [13607]
-INFO:     Waiting for application startup.
-INFO:     Application startup complete.
-INFO:     Uvicorn running on https://0.0.0.0:8443 (Press CTRL+C to quit)
-INFO:     20.243.195.59:60112 - "POST /attest HTTP/1.1" 200 OK
-INFO:     20.243.195.59:60118 - "POST /add HTTP/1.1" 200 OK
-```
+[config] attester = 127.0.0.1:8000, verifier = QvlVerifier
+[tls] TLSv1.3, cipher = TLS_AES_256_GCM_SHA384
+[tls] cb          = ...
+[tls] spki_sha256 = ...
+[evidence] quote = 8000 bytes, event_log = 262144 bytes
 
-#### RP
-```
-(venv) user@machine:~/Develop/tdx/Humane-RAFW-TDX/relying-party$ sudo make
-./venv/bin/python3 rp_client.py
-[config] ATTESTER_URL = https://xxx.125.0.65:8443/
-/home/aos/Develop/tdx/Humane-RAFW-TDX/relying-party/venv/lib/python3.12/site-packages/urllib3/connectionpool.py:1097: InsecureRequestWarning: Unverified HTTPS request is being made to host 'xxx.125.0.65'. Adding certificate verification is strongly advised. See: https://urllib3.readthedocs.io/en/latest/advanced-usage.html#tls-warnings
-  warnings.warn(
-Obtained TD Quote successfully.
-Quote size: 5243 bytes
-Nonce sent: 86c33b6891453d35e012ee74e6237a31d5ff77e2b041026b5da58e01e502cc30
-Saved pinned certificate: ./pinned_attester_cert.pem
-Saved TD Event Log: ./tdeventlog.txt
-Saved IMA runtime measurements: ./ima_runtime_measurements.txt
-
-Quote version -> 4
-
-TEE type -> 0x81
-
-
-[Report Body in TD Quote]
-MRSEAM               -> 27b67e0b20508f0acfb8a99df4283a7c86ae569d85d556a91d4eb20e56b5d42d5e65b31a3a6996e8e461f104f32fdeec
-
-MRSIGNERSEAM         -> 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
-
-SEAM Attributes      -> 0000000000000000
-
-TD Attributes        -> 0000001000000000
-
-XFAM                 -> e702060000000000
-
-MRTD                 -> eea8b6a814569a52bd1e12f6b869bb2d9c0c8a7a43e658ffc3b42c199f116157ea7f04d359c7fdfd8ac483152cc13542
-
-MRCONFIGID           -> 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
-
-MROWNER              -> 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
-
-MROWNERCONFIG        -> 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
-
-RTMR[0]              -> 2a66fda697dc57788b7d1bf5f49a789f5a19f9516418818a87ed362d943ca433f5fe4f147c4e18a7cc9817a67f4dde5d
-
-RTMR[1]              -> f858ed2aecba4ecd29084352c6b5c6e403c0bec89b8c852f90fa5a8cee796ffa095518c5cd8b92c25c1856e932a95877
-
-RTMR[2]              -> 4551943829431064a863db04de6345622a614850ca2f6aced8b10df67ada1b6d433ba27015eda194a3fd09a81190a02b
-
-RTMR[3]              -> 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
-
-Report Data          -> 3d78d26597dadc7f0190f2a878129aedbb24b3e5a8c370c5a9f291c1faf3440dfc99e98510bd89382a1d5856fe47bcfd0f3d102ec48f92f474cf01757e0d05e4
-
-Is TD in Debug mode? -> False
-
-Collateral expiration status -> 0
-
-RA Status: OK (0x0)
-Quote is trusted.
-MRTD matched.
-MRSEAM matched.
-MRSIGNERSEAM matched.
-RTMR[0] matched.
-RTMR[1] matched.
-RTMR[2] matched.
-RTMR[3] matched.
-MRCONFIGID matched.
-MROWNER matched.
-MROWNERCONFIG matched.
-TD is not in Debug mode.
-Collateral hasn't expired.
-672
-536
+[Attestation Result]
+TCB status           -> OK (0x0)
+MR_SEAM              -> ...
+MR_TD                -> ...
+RTMR0                -> ...
+RTMR1                -> ...
+RTMR2                -> ...
+RTMR3                -> 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+REPORT_DATA          -> ...
+Debug mode           -> False
+Event log replay     -> matched (111 events)
 
 [Supplemental Data]
-version                          -> 3.4
-earliest_issue_date              -> 2018-05-21T10:45:10+00:00
-latest_issue_date                -> 2026-04-06T08:21:38+00:00
-earliest_expiration_date         -> 2026-05-06T05:12:08+00:00
-tcb_level_date_tag               -> 2024-11-13T00:00:00+00:00
-pck_crl_num                      -> 1
-root_ca_crl_num                  -> 1
-tcb_eval_ref_num                 -> 18
-root_key_id                      -> 46e403bd34f05a3f2817ab9badcaacc7ffc98e0f261008cd30dae936cace18d5dcf58eef31463613de1570d516200993
-pck_ppid                         -> d9ade6cf7a7e4d2f4871b803ba765180
-tcb_cpusvn                       -> 03030202040100050000000000000000
-tcb_pce_isvsvn                   -> 13
-pce_id                           -> 0
-tee_type                         -> 0x0
-sgx_type                         -> 1
-platform_instance_id             -> 7a42b971218ed887c723b5f561607e39
-dynamic_platform                 -> TRUE
-cached_keys                      -> TRUE
-smt_enabled                      -> TRUE
-sa_list                          -> (empty)
-qe_iden_earliest_issue_date      -> N/A
-qe_iden_latest_issue_date        -> N/A
-qe_iden_earliest_expiration_date -> N/A
-qe_iden_tcb_level_date_tag       -> N/A
-qe_iden_tcb_eval_ref_num         -> 0
-qe_iden_status                   -> OK
+...
+allowed              -> True
 
-SMT is enabled, allowed by user's policy.
-Sufficient TCB Evaluation Dataset Number.
-No Security Advisories reported.
-Report Data matched.
-
-Attester is Trusted. Accept RA.
-
-Display TD Event Log? (y/N): n
-Display IMA runtime measurements? (y/N): n
-Secure Add Result: 100 + 200 = 300
-[cleanup] Removed ./pinned_attester_cert.pem
+Attester is Trusted and bound to this TLS connection.
+Secure Add Result: 100 + 200 = 300  (request #2 on the same TLS connection)
 ```
 
-途中、上記のようにTDイベントログ（OSカーネルまでの測定ログ）とIMAログ（OSカーネルより先の測定ログ）を表示するかを聞かれるため、必要な場合は`y`と入力して表示させてください。  
-RA後は、上記のように簡単な秘密計算（整数を2つ安全に送り、その和をTDに計算させ、結果を安全に受け取り表示させる）が実行されます。
+検証に成功すると、上記のように同じTLS接続の2つ目のリクエストとして簡単な秘密計算（整数を2つ安全に送り、その和をTDに計算させ、結果を安全に受け取り表示させる）が実行されます。検証に失敗した場合は、`REJECT:`の行に理由が表示され、何も送らずに接続を閉じます。
+
+## GCPのTDX VMでの実行
+ベアメタルではなく、GCPのTDX VM（Confidential VM）1台の中でAttesterとRPを動かして確認しました。手順は以下の通りです。
+
+* 外部IPアドレスを付けずにVMを作成し、IAP経由でSSHする。
+    ```sh
+    gcloud compute ssh <VM名> --zone <ゾーン> --tunnel-through-iap
+    ```
+
+* `python3-venv`等をインストールする前に、`apt update`を実行する（実行しないとパッケージが見つからない）。
+    ```sh
+    sudo apt update
+    sudo apt install -y python3-venv
+    ```
+
+* QCNL（`/etc/sgx_default_qcnl.conf`）の`pccs_url`をIntel PCS（`https://api.trustedservices.intel.com/sgx/certification/v4/`）に向ける。コラテラルはIntel PCSから直接取得できたため、**PCCSは不要**だった。
+
+* RPのvenvに`requirements.txt`のパッケージ（`pyOpenSSL`・`h11`・`cryptography`）が入っている事を確認する。
+
+* 以降は「RAフレームワークの準備と実行」の手順と同じ。RPの`settings.toml`は`https://127.0.0.1:8000/`とする。
+
+### 実機で確認した結果
+TCB statusはOK、CCELの再計算は111件で一致し、`decide: True`となり、同じTLS接続の2つ目のリクエストで`/add`が成功する事を確認しました。なお、今回の実機確認はAttesterとRPが同じVM内という構成で行っています。
 
 ## 本フレームワークの応用
-本フレームワークは、Attested-TLSを採用したPythonベースの可読性も高い実装となっているため、このフレームワークの上にさらに独自のワークロードを載せるといった事が今までのHumaneシリーズよりもしやすくなっています。
+本フレームワークは、post-handshake attestationを採用したPythonベースの可読性も高い実装となっているため、このフレームワークの上にさらに独自のワークロードを載せるといった事が今までのHumaneシリーズよりもしやすくなっています。
 
-RP側が`rp_client.py`で`call_add_api()`にて、Attester側が`api.py`の`@app.post("/add")`APIにて行っているものを拡張するだけで、多様なREST APIベースのAttestedなTEE実装を行う事が可能です。
+RP側が`rp_client.py`の`run_session()`で、検証に成功した接続を使って`call_add_api(conn, a, b)`を呼んでいる部分と、Attester側が`api.py`の`@app.post("/add")`APIで行っているものを拡張するだけで、多様なREST APIベースのAttestedなTEE実装を行う事が可能です。アプリ通信は必ず検証したのと同じTLS接続（`AttestedConnection`）で行ってください。
 
 ## 既知の問題点
-* 2026/4/17現在、LinuxカーネルはIMAが測定した際にその値をRTMR[2]にExtendしないという実装になっています。このままではユーザワークロード等を測定できないため、例えば[こちら](https://github.com/cc-api/container-integrity-measurement-agent)等を組み合わせ、測定させるようなパッチを適用する必要があります。安定した対応策が確立されたら本リポジトリにも展開予定です。
+* 2026/4/17現在、LinuxカーネルはIMAが測定した際にその値をRTMR[2]にExtendしないという実装になっています（GCPのTDX VM、カーネル7.0.0-1018-gcpでも、IMAはvTPMのPCR 10にのみExtendしていました）。このため本ブランチでは、IMAログは扱っていません（Attesterは返さず、RPも検証しません）。ユーザワークロードを測定するには、例えば[こちら](https://github.com/cc-api/container-integrity-measurement-agent)等を組み合わせる必要があります。
+
+* RTMR[0]〜[2]が保証するのはカーネル・initrd・カーネルコマンドラインまでで、ルートファイルシステム上のAttesterのバイナリが書き換えられても検出できません。
+
+* Supplemental Dataの`tee_type`は、TDXのQuoteでも`0x0`と表示されます。DCAP 1.27のQvL（`qve.cpp`）はこのフィールドに値を設定しないためです。TDXのQuoteである事は、Quoteのヘッダの`tee_type`（`0x81`）で確認しています。
+
+* Supplemental Dataの`sa_list_current`（TD-Preserving update後の、現在のTCBレベルのSecurity Advisory）は表示するだけで、`allowed_sa_list`との照合には使っていません。照合しているのは`sa_list`（TDの起動時のTCBレベル）のみです。
+
+* TD Quoteのバージョン5には対応していません。
 
 * OSカーネルより先はIMAによって測定できますが、IMAポリシ自体は測定されないため変更できてしまうというIMA特有の問題があります。こちらも解決できた場合には本リポジトリに展開する予定です。
 
