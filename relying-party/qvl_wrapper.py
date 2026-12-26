@@ -3,9 +3,10 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
-LIB = "./libqvlwrapper.so"
+# カレントディレクトリではなく、このファイルと同じディレクトリから読む
+LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libqvlwrapper.so")
 if not os.path.exists(LIB):
-    raise RuntimeError("libqvlwrapper.so not found. Run `make build` first.")
+    raise RuntimeError(f"libqvlwrapper.so not found at {LIB}. Run `make build` in relying-party directory first.")
 
 lib = ctypes.CDLL(LIB)
 

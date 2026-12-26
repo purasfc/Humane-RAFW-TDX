@@ -5,6 +5,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.ssl_ import create_urllib3_context
 import base64
 import hashlib
+import hmac
 import tomllib
 import ctypes
 import datetime
@@ -18,7 +19,8 @@ PINNED_CERT_PATH = "./pinned_attester_cert.pem"
 
 ROOT_KEY_ID_SIZE = 48
 PLATFORM_INSTANCE_ID_SIZE = 16
-MAX_SA_LIST_SIZE = 320
+# DCAP 1.27 の sgx_qve_header.h (sgx_ql_qv_supplemental_t) と同じ値
+MAX_SA_LIST_SIZE = 450
 
 class QvResult(IntEnum):
     OK = 0x00000000
@@ -72,7 +74,26 @@ class SupplementalData(ctypes.Structure):
         ("qe_iden_tcb_level_date_tag", ctypes.c_int64),
         ("qe_iden_tcb_eval_ref_num", ctypes.c_uint32),
         ("qe_iden_status", ctypes.c_uint32),
+        ("platform_tcb_level_date_tag", ctypes.c_int64),
+        # minor_version 5 で追加 (TD-Preserving update 後の現在の TCB レベルで評価した値)
+        ("tcb_date_current", ctypes.c_int64),
+        ("tcb_status_current", ctypes.c_uint32),
+        ("sa_list_current", ctypes.c_char * MAX_SA_LIST_SIZE),
     ]
+
+# 判定に使うフィールド (smt_enabled, tcb_eval_ref_num, sa_list) を含む最小の長さ。
+# QVL の古いバージョン (supplemental data の minor_version が小さい) は後ろのフィールドが無く短い
+SUPPLEMENTAL_MIN_SIZE = SupplementalData.qe_iden_earliest_issue_date.offset
+
+POLICY_KEYS = [
+    "allow_debug", "allow_collateral_expiration", "allow_configuration_needed",
+    "allow_sw_hardening_needed", "allow_out_of_date", "allow_td_relaunch_advised",
+    "allow_smt_enabled", "required_tcb_eval_ds_num", "allowed_sa_list",
+]
+MEASUREMENT_KEYS = [
+    "mr_td", "mr_seam", "mrsigner_seam", "rtmr0", "rtmr1", "rtmr2", "rtmr3",
+    "mr_config_id", "mr_owner", "mr_owner_config",
+]
 
 
 def cleanup_pinned_cert():
@@ -161,10 +182,19 @@ def request_quote():
 
 # Supplemental Dataを専用構造体に変換
 def parse_supplemental_data(supp_bytes: bytes) -> SupplementalData:
-    if len(supp_bytes) < ctypes.sizeof(SupplementalData):
+    # 古い QVL が返す短いデータも受け入れ、足りない後ろのフィールドはゼロで埋める
+    if len(supp_bytes) < SUPPLEMENTAL_MIN_SIZE:
         raise RuntimeError("Supplemental Data size is too small.")
 
-    return SupplementalData.from_buffer_copy(supp_bytes)
+    size = ctypes.sizeof(SupplementalData)
+    return SupplementalData.from_buffer_copy(supp_bytes[:size].ljust(size, b"\x00"))
+
+
+def flag_name(value: int) -> str:
+    try:
+        return PckCertFlag(value).name
+    except ValueError:
+        return f"UNKNOWN ({value:#x})"
 
 
 # 測定値比較関数
@@ -222,7 +252,8 @@ def appraise_quote(quote: bytes, qvl_out: QvlVerifyOutPy,
         print("Invalid Quote type.")
         return False
 
-    if quote_size < report_base + 564:
+    # TD report body は 584 バイト (REPORTDATA は report_base+520 から 64 バイト)
+    if quote_size < report_base + 584:
         print(f"Invalid Quote size: {quote_size}")
         return False
 
@@ -316,6 +347,12 @@ def appraise_quote(quote: bytes, qvl_out: QvlVerifyOutPy,
     with open("reference.toml", "rb") as f:
         ref = tomllib.load(f)
 
+    missing = [f"policy.{k}" for k in POLICY_KEYS if k not in ref.get("policy", {})]
+    missing += [f"measurements.{k}" for k in MEASUREMENT_KEYS if k not in ref.get("measurements", {})]
+    if missing:
+        print(f"reference.toml is missing keys: {', '.join(missing)} (see reference_template.toml)")
+        return False
+
     def load_ref(key: str) -> bytes | None:
         val = ref["measurements"][key]
         if val == "none":
@@ -346,7 +383,11 @@ def appraise_quote(quote: bytes, qvl_out: QvlVerifyOutPy,
     allowed_sa_list = ref["policy"]["allowed_sa_list"]
 
     # RAステータスチェック
-    ra_status = QvResult(qvl_out.quote_verification_result)
+    try:
+        ra_status = QvResult(qvl_out.quote_verification_result)
+    except ValueError:
+        print(f"Unknown RA Status: {qvl_out.quote_verification_result:#x}")
+        return False
     print(f"RA Status: {ra_status.name} ({ra_status.value:#x})")
 
     if ra_status == QvResult.OK:
@@ -444,9 +485,6 @@ def appraise_quote(quote: bytes, qvl_out: QvlVerifyOutPy,
         print("Cannot obtain Supplemental Data.")
         return False
 
-    print(len(qvl_out.supplemental_data))
-    print(ctypes.sizeof(SupplementalData))
-
 
     # Supplemental Dataの内容表示
     print("\n[Supplemental Data]")
@@ -470,9 +508,9 @@ def appraise_quote(quote: bytes, qvl_out: QvlVerifyOutPy,
     print(f"{'tee_type':<{W}}-> {hex(supp.tee_type)}")
     print(f"{'sgx_type':<{W}}-> {supp.sgx_type}")
     print(f"{'platform_instance_id':<{W}}-> {bytes(supp.platform_instance_id).hex()}")
-    print(f"{'dynamic_platform':<{W}}-> {PckCertFlag(supp.dynamic_platform).name}")
-    print(f"{'cached_keys':<{W}}-> {PckCertFlag(supp.cached_keys).name}")
-    print(f"{'smt_enabled':<{W}}-> {PckCertFlag(supp.smt_enabled).name}")
+    print(f"{'dynamic_platform':<{W}}-> {flag_name(supp.dynamic_platform)}")
+    print(f"{'cached_keys':<{W}}-> {flag_name(supp.cached_keys)}")
+    print(f"{'smt_enabled':<{W}}-> {flag_name(supp.smt_enabled)}")
 
     sa = supp.sa_list.rstrip(b"\x00").decode(errors="ignore")
     print(f"{'sa_list':<{W}}-> {sa if sa else '(empty)'}")
@@ -541,7 +579,7 @@ def appraise_quote(quote: bytes, qvl_out: QvlVerifyOutPy,
 
     expected_report_data = cert_hash + expected_nonce_log_hash
 
-    if report_data != expected_report_data:
+    if not hmac.compare_digest(report_data, expected_report_data):
         print(
             "Report Data mismatch\n"
             f" expected: {expected_report_data.hex()}\n"
@@ -602,10 +640,12 @@ def do_RA():
 
     verify_result = verify_quote(quote_bytes)
 
-    if verify_result.wrapper_ret != 0:
-        print(f"Failed to verify Quote. wrapper_ret: {verify_result.wrapper_ret:#x}")
-    if verify_result.dcap_ret != 0:
-        print(f"Failed to verify Quote. dcap_ret: {verify_result.dcap_ret:#x}")
+    # 検証の呼び出し自体が失敗した場合は、quote_verification_result が信用できないので拒否する
+    if verify_result.wrapper_ret != 0 or verify_result.dcap_ret != 0:
+        print(f"Failed to verify Quote. wrapper_ret: {verify_result.wrapper_ret:#x}, "
+              f"dcap_ret: {verify_result.dcap_ret:#x}")
+        print("\nAttester is Untrusted. Reject RA.")
+        sys.exit()
 
     status = appraise_quote(quote_bytes, verify_result,
         result["cert_hash"], result["nonce"], result["tdeventlog"], result["ima_log"], result["nonce_log_hash"])

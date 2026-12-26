@@ -19,7 +19,7 @@ LIB_PATH = _find_libtdxwrapper()
 if not os.path.exists(LIB_PATH):
     raise RuntimeError(
         f"libtdxwrapper.so not found at {LIB_PATH}. "
-        "Run 'make build' in attester directory first."
+        "Run 'make build_so' in attester directory first."
     )
 
 lib = ctypes.CDLL(LIB_PATH)
